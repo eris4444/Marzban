@@ -1,4 +1,7 @@
 {
+  "activity.duration": "Length",
+  "activity.video": "Video",
+  "activity.voice": "Voice",
   "activity.usage": "Usage per service (estimate)",
   "activity.usageHint": "An estimate: Xray counts upload/download per user only, not per site. Each hour's real traffic is shared out by the number of connections to each service, so a video app with few connections can be shown too low.",
   "activity.range.30m": "Last 30 minutes",
@@ -9,7 +12,7 @@
   "activity.inCall": "In a call on",
   "activity.other": "Other addresses",
   "activity.calls": "Calls",
-  "activity.callsHint": "Voice and video calls through the VPN to the app's call servers. Only whether and when: voice and video look the same, and direct peer-to-peer calls are not seen.",
+  "activity.callsHint": "Calls through the VPN to the app's call servers, with start and end time (about ±30 s) and whether it was voice or video (from the call's traffic rate). Direct peer-to-peer calls are not seen.",
   "activity.noCalls": "No calls in this range",
   "activity.otherApp": "Other app",
   "activity.live": "Now",

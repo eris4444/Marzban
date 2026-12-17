@@ -69,6 +69,10 @@ type CallRow = {
   end: string;
   conns: number;
   nodes: number[];
+  exact?: boolean;
+  kind?: "voice" | "video" | "";
+  up?: number;
+  down?: number;
 };
 type NowRow = { service: string; last_seen: string; conns: number };
 type UsageRow = { service: string; up: number; down: number; conns: number };
@@ -228,11 +232,15 @@ export const ActivityModal: FC = () => {
     (c) => serverNow.diff(dayjs.utc(c.end), "minute") <= 0
   );
   const callLength = (c: CallRow) => {
-    const minutes = Math.max(dayjs.utc(c.end).diff(dayjs.utc(c.start), "minute"), 1);
-    return minutes >= 60
-      ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-      : `~${minutes}m`;
+    const seconds = Math.max(dayjs.utc(c.end).diff(dayjs.utc(c.start), "second"), 1);
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const sec = seconds % 60;
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
   };
+  const clock = (value: string, withSeconds = false) =>
+    dayjs.utc(value).local().format(withSeconds ? "HH:mm:ss" : "HH:mm");
 
   return (
     <Modal
@@ -499,15 +507,35 @@ export const ActivityModal: FC = () => {
                       <Row key={c.start + c.service}>
                         <HStack justifyContent="space-between" alignItems="flex-start" gap={3}>
                           <Box minW={0} flex={1}>
-                            <Text fontSize="sm" fontWeight="semibold">
-                              📞 {c.service === "Other app" ? t("activity.otherApp") : c.service}
+                            <HStack gap={2} flexWrap="wrap">
+                              <Text fontSize="sm" fontWeight="semibold">
+                                {c.kind === "video" ? "🎥" : "📞"}{" "}
+                                {c.service === "Other app" ? t("activity.otherApp") : c.service}
+                              </Text>
+                              {c.kind && (
+                                <Badge
+                                  borderRadius="full"
+                                  px={2}
+                                  textTransform="none"
+                                  colorScheme={c.kind === "video" ? "purple" : "green"}
+                                >
+                                  {t(c.kind === "video" ? "activity.video" : "activity.voice")}
+                                </Badge>
+                              )}
+                            </HStack>
+                            <Text fontSize="sm" mt={0.5}>
+                              <Ltr strong>
+                                {dayjs.utc(c.start).local().format("MM/DD")}{" "}
+                                {clock(c.start, !!c.exact)} → {clock(c.end, !!c.exact)}
+                              </Ltr>
                             </Text>
                             <Meta>
-                              <Ltr>
-                                {localTime(c.start)} → {dayjs.utc(c.end).local().format("HH:mm")}
-                              </Ltr>
-                              {dot}
-                              <Ltr>{callLength(c)}</Ltr>
+                              {t("activity.duration")}: <Ltr>{c.exact ? "" : "~"}{callLength(c)}</Ltr>
+                              {!!(c.up || c.down) && (
+                                <>
+                                  {dot}↑ <Ltr>{formatBytes(c.up || 0)}</Ltr> ↓ <Ltr>{formatBytes(c.down || 0)}</Ltr>
+                                </>
+                              )}
                               {dot}
                               {c.nodes.map(nodeName).join(", ")}
                             </Meta>

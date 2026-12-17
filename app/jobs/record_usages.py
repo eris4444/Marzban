@@ -123,10 +123,16 @@ def get_users_stats(api: XRayAPI, links: dict = None):
         return []
 
 
-def get_outbounds_stats(api: XRayAPI):
+def get_outbounds_stats(api: XRayAPI, calls: list = None):
+    """calls: if given, gets [up, down] of the activity calls outbound added to it."""
     try:
+        stats = list(filter(attrgetter('value'), api.get_outbounds_stats(reset=True, timeout=10)))
+        if calls is not None:
+            for stat in stats:
+                if stat.name == activity.CALLS_OUTBOUND:
+                    calls[0 if stat.link == "uplink" else 1] += stat.value
         params = [{"up": stat.value, "down": 0} if stat.link == "uplink" else {"up": 0, "down": stat.value}
-                  for stat in filter(attrgetter('value'), api.get_outbounds_stats(reset=True, timeout=10))]
+                  for stat in stats]
         return params
     except xray_exc.XrayError:
         return []
@@ -213,9 +219,13 @@ def record_node_usages():
             api_instances[node_id] = node.api
             usage_coefficient[node_id] = node.usage_coefficient
 
+    calls = {node_id: [0, 0] for node_id in api_instances} if activity.ENABLED else {}
     with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {node_id: executor.submit(get_outbounds_stats, api) for node_id, api in api_instances.items()}
+        futures = {node_id: executor.submit(get_outbounds_stats, api, calls.get(node_id))
+                   for node_id, api in api_instances.items()}
     api_params = {node_id: future.result() for node_id, future in futures.items()}
+    for node_id, (up, down) in calls.items():
+        activity.add_call_traffic(node_id, up, down)
 
     total_up, total_down = system_totals(api_params, usage_coefficient, SYSTEM_USAGE_WITH_COEFFICIENT)
     if not (total_up or total_down):

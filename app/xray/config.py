@@ -60,6 +60,26 @@ class XRayConfig(dict):
         self._resolve_inbounds()
 
         self._apply_api()
+        self._apply_activity_calls()
+
+    def _apply_activity_calls(self):
+        """USER_ACTIVITY_LOG: route call traffic through its own outbound so its bytes are counted
+        apart (exact call end, voice or video). Same exit as the first outbound."""
+        from config import USER_ACTIVITY_CALL_TRAFFIC, USER_ACTIVITY_LOG
+        if not (USER_ACTIVITY_LOG and USER_ACTIVITY_CALL_TRAFFIC):
+            return
+        from app.activity import CALLS_OUTBOUND, calls_routing
+        if any(o.get("tag") == CALLS_OUTBOUND for o in self.get("outbounds", [])):
+            return
+        outbound, rules = calls_routing(self.get("outbounds", []))
+        if not outbound:
+            return
+        self["outbounds"].append(outbound)
+        routing = self.setdefault("routing", {})
+        rules_list = routing.setdefault("rules", [])
+        # after the API rule (always first), before the config's own rules
+        at = 1 if rules_list and rules_list[0].get("outboundTag") == "API" else 0
+        rules_list[at:at] = rules
 
     def _apply_api(self):
         api_inbound = self.get_inbound("API_INBOUND")

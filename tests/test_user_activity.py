@@ -14,7 +14,7 @@ NOW = datetime(2026, 12, 17, 10, 20, 0)
 @pytest.fixture
 def db(tmp_path):
     activity._traffic.clear(), activity._sites.clear(), activity._ips.clear(), activity._clients.clear()
-    activity._calls.clear(), activity._recent.clear()
+    activity._calls.clear(), activity._recent.clear(), activity._call_traffic.clear()
     return str(tmp_path / "activity.sqlite3")
 
 
@@ -222,6 +222,7 @@ def _udp(dst, uid=13):
 
 
 def test_calls_are_found_and_joined(db, monkeypatch):
+    monkeypatch.setattr(activity, "_now", lambda: NOW)
     monkeypatch.setattr(activity, "_reverse", lambda ip: {"157.240.0.9": "whatsapp-chatd-edge-shv-01-lhr6.facebook.com"}.get(ip, ""))
     t0 = NOW - timedelta(hours=2)
     # WhatsApp call: 12 minutes of UDP 3478 to a Meta relay
@@ -310,3 +311,79 @@ def test_usage_by_service_shares_each_hour():
     assert usage == {"Instagram": (75, 750, 3), "Google": (25, 250, 1), "example.co.uk": (50, 500, 5)}
     # an hour with traffic but no sites goes to Other
     assert activity.usage_by_service([("2026-12-17 12:00", 2, 9, 9)], [])[0]["service"] == "Other"
+
+
+def _sample(t0, seconds, rate):
+    """call outbound samples every 30 s from t0 for `seconds`, `rate` bytes/s each way."""
+    return [(t0 + timedelta(seconds=s), rate * 30, rate * 30) for s in range(30, seconds + 1, 30)]
+
+
+def test_call_end_and_kind_from_call_traffic():
+    t0 = datetime(2026, 12, 17, 14, 0, 12)
+    first, last = t0.isoformat(timespec="seconds"), (t0 + timedelta(seconds=40)).isoformat(timespec="seconds")
+    rows = [("2026-12-17 14:00", 1, "57.144.249.54", 3478, 3, "edgeray-wa-wasp-shv-01-fra3.facebook.com", first, last)]
+    # a 7-minute voice call (~5 KB/s each way), then the node is quiet, then another call later
+    samples = {1: _sample(t0, 420, 5000) + [(t0 + timedelta(minutes=40), 900_000, 900_000)]}
+    (call,) = activity._merge_calls(rows, samples)
+    assert call["start"] == "2026-12-17T14:00:12"
+    assert call["end"] == "2026-12-17T14:07:12"
+    assert call["kind"] == "voice" and call["up"] == 14 * 150_000
+    # video: ~80 KB/s each way for 3 minutes
+    (call,) = activity._merge_calls(rows, {1: _sample(t0, 180, 80_000)})
+    assert call["kind"] == "video" and call["end"] == "2026-12-17T14:03:12"
+    # no call traffic counted (older panel, other first outbound): the 5-minute slot as before
+    (call,) = activity._merge_calls([r[:6] for r in rows])
+    assert (call["start"], call["end"], call["kind"]) == ("2026-12-17T14:00:00", "2026-12-17T14:05:00", "")
+
+
+def test_call_times_are_stored(db):
+    t0 = NOW - timedelta(minutes=20)
+    activity.add_access_lines(1, _udp("91.108.56.130:599"), now=t0)
+    activity.add_access_lines(1, _udp("91.108.56.130:599"), now=t0 + timedelta(seconds=50))
+    for s in range(30, 241, 30):
+        activity.add_call_traffic(1, 6000 * 30, 6000 * 30, now=t0 + timedelta(seconds=s))
+    activity.add_call_traffic(1, 0, 0, now=t0 + timedelta(seconds=270))  # nothing: not stored
+    activity.flush(db, now=NOW)
+    (call,) = activity.user_activity(13, NOW - timedelta(hours=1), NOW, path=db, now=NOW)["calls"]
+    assert call["service"] == "Telegram"
+    assert call["start"] == t0.isoformat(timespec="seconds")
+    assert call["end"] == (t0 + timedelta(seconds=240)).isoformat(timespec="seconds")
+    assert call["kind"] == "voice"
+    conn = activity.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM call_traffic").fetchone()[0] == 8
+
+
+def test_calls_outbound_in_the_xray_config(monkeypatch):
+    import config as cfg
+    from app.xray.config import XRayConfig
+    monkeypatch.setattr(cfg, "USER_ACTIVITY_LOG", True)
+    monkeypatch.setattr(cfg, "USER_ACTIVITY_CALL_TRAFFIC", True)
+    base = {"inbounds": [{"tag": "VLESS_TCP", "protocol": "vless", "port": 2000,
+                          "settings": {"clients": []}, "streamSettings": {"network": "tcp"}}],
+            "outbounds": [{"protocol": "freedom", "tag": "DIRECT", "settings": {"domainStrategy": "UseIPv4"}},
+                          {"protocol": "blackhole", "tag": "BLOCK"}],
+            "routing": {"rules": [{"type": "field", "ip": ["geoip:private"], "outboundTag": "BLOCK"}]}}
+    conf = XRayConfig(base)
+    calls = [o for o in conf["outbounds"] if o["tag"] == activity.CALLS_OUTBOUND]
+    assert calls == [{"protocol": "freedom", "tag": "ACTIVITY_CALLS", "settings": {"domainStrategy": "UseIPv4"}}]
+    tags = [r.get("outboundTag") for r in conf["routing"]["rules"]]
+    assert tags == ["API", "ACTIVITY_CALLS", "ACTIVITY_CALLS", "BLOCK"]
+    assert "443" not in conf["routing"]["rules"][1]["port"].split(",")
+    # copies for nodes keep it once
+    assert [o["tag"] for o in conf.copy()["outbounds"]].count("ACTIVITY_CALLS") == 1
+    # a config whose first outbound is not freedom (WARP, a relay ...) is left alone
+    other = dict(base, outbounds=[{"protocol": "wireguard", "tag": "WARP", "settings": {}}])
+    assert "ACTIVITY_CALLS" not in [o["tag"] for o in XRayConfig(other)["outbounds"]]
+    monkeypatch.setattr(cfg, "USER_ACTIVITY_CALL_TRAFFIC", False)
+    assert "ACTIVITY_CALLS" not in [o["tag"] for o in XRayConfig(base)["outbounds"]]
+
+
+def test_outbound_stats_feed_call_traffic():
+    from xray_api.stats import StatResponse
+    stats = [StatResponse("DIRECT", "outbound", "uplink", 100), StatResponse("ACTIVITY_CALLS", "outbound", "uplink", 7),
+             StatResponse("ACTIVITY_CALLS", "outbound", "downlink", 9)]
+    api = SimpleNamespace(get_outbounds_stats=lambda reset, timeout: stats)
+    calls = [0, 0]
+    params = record_usages.get_outbounds_stats(api, calls)
+    assert calls == [7, 9]
+    assert sum(p["up"] + p["down"] for p in params) == 116  # node totals still count everything

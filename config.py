@@ -142,6 +142,8 @@ SYSTEM_USAGE_WITH_COEFFICIENT = config("SYSTEM_USAGE_WITH_COEFFICIENT", cast=boo
 USER_ACTIVITY_LOG = config("USER_ACTIVITY_LOG", cast=bool, default=False)
 USER_ACTIVITY_DB = config("USER_ACTIVITY_DB", default="/var/lib/marzban/activity.sqlite3")
 USER_ACTIVITY_DAYS = config("USER_ACTIVITY_DAYS", cast=int, default=4)
+# send call traffic through its own copy of the first (freedom) outbound to time calls exactly
+USER_ACTIVITY_CALL_TRAFFIC = config("USER_ACTIVITY_CALL_TRAFFIC", cast=bool, default=True)
 
 # headers: profile-update-interval, support-url, profile-title
 SUB_UPDATE_INTERVAL = config("SUB_UPDATE_INTERVAL", default="12")

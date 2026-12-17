@@ -14,6 +14,7 @@ Turn it on in `.env` and restart the panel:
 USER_ACTIVITY_LOG = True
 # USER_ACTIVITY_DB = "/var/lib/marzban/activity.sqlite3"
 # USER_ACTIVITY_DAYS = 4
+# USER_ACTIVITY_CALL_TRAFFIC = True
 ```
 
 How it works:
@@ -24,6 +25,11 @@ How it works:
 - Upload and download come from the same user stats the usage counter reads, kept apart.
 - Only hourly counts are stored, in their own SQLite file, so the panel's database is never changed.
   New counts are written every minute; rows older than `USER_ACTIVITY_DAYS` are deleted every hour.
+- Calls: UDP to Meta and Telegram call servers and STUN ports. The start is the first such packet's log line.
+  With `USER_ACTIVITY_CALL_TRAFFIC` (default on) the panel adds an outbound `ACTIVITY_CALLS` (a copy of the
+  first outbound, only when that one is `freedom`) and routing rules for that traffic, so Xray counts call bytes
+  apart: the call ends when they stop (about ±30 s, the node stats interval) and the rate tells voice from video.
+  Nothing is added to the config file itself; turn it off if your rules must handle that traffic.
   Deleting a user deletes their activity.
 - `GET /api/user/{username}/activity?start=&end=` returns the same data (default: the last 24 hours).
 
