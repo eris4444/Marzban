@@ -421,16 +421,23 @@ time.sleep(2)
 s.close()"
     sleep 1; cat /tmp/client.log' >"$WORK/client-$site.log" 2>&1
 }
-activity_client "$IP_A" e2e-activity-rest.example.com
-activity_client "$IP_E" e2e-activity-rpyc.example.com
-cat "$WORK/client-e2e-activity-rest.example.com.log"
+# the nodes may still be restarting after step 3b put the old config back
+wait_connected node-a node-e
+expect_ports "node-a serves VLESS_TCP for alice" "$IP_A" 20002 ""
+expect_ports "node-e serves VLESS_TCP for alice" "$IP_E" 20002 ""
 has_site() { jq -e --arg h "$1" 'any(.sites[]; .host == $h)' "$WORK/resp" >/dev/null; }
-for _ in $(seq 45); do
+for try in $(seq 45); do
+  # (re)connect through every node whose site is still missing, every 20 s
+  if ((try % 10 == 1)); then
+    has_site e2e-activity-rest.example.com 2>/dev/null || activity_client "$IP_A" e2e-activity-rest.example.com
+    has_site e2e-activity-rpyc.example.com 2>/dev/null || activity_client "$IP_E" e2e-activity-rpyc.example.com
+  fi
   api GET /user/alice/activity >/dev/null
   has_site e2e-activity-rest.example.com && has_site e2e-activity-rpyc.example.com &&
     jq -e '([.traffic[] | .up + .down] | add // 0) > 0' "$WORK/resp" >/dev/null && break
   sleep 2
 done
+cat "$WORK/client-e2e-activity-rest.example.com.log"
 jq -c . "$WORK/resp"
 check "activity is on" [ "$(body .enabled)" = true ]
 check "site seen through a REST node's log" has_site e2e-activity-rest.example.com
