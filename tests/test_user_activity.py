@@ -272,3 +272,32 @@ def test_whatsapp_call_relay_names():
     assert activity.call_service("57.144.249.54", 3478, "edgeray-wa-wasp-shv-01-fra3.facebook.com") == "WhatsApp"
     # a Meta relay whose name does not say the app is not called Messenger
     assert activity.call_service("57.144.249.55", 3478, "edgeray-shv-01-fra3.facebook.com") == "WhatsApp / Instagram / Messenger"
+
+
+def _meta_call_rows(slot, *names_and_conns):
+    return [(slot, 1, f"2a03:2880::{i}", 3478, c, n) for i, (n, c) in enumerate(names_and_conns)]
+
+
+def test_instagram_call_is_not_whatsapp():
+    # what a real Instagram call looked like: relay + pings to Instagram, Messenger and WhatsApp
+    rows = _meta_call_rows("2026-12-17 14:15",
+        ("edge-turnservice-instagram6-shv-01-fra3.facebook.com", 12),
+        ("edgeray-instagram6-shv-01-dus1.facebook.com", 4), ("edgeray-msgr6-shv-01-fra3.facebook.com", 4),
+        ("edgeray-msgr-shv-01-dus1.facebook.com", 1), ("edgeray-wa-wasp-shv-01-fra9.facebook.com", 2),
+        ("edgeray-wa-wasp6-shv-01-fra9.facebook.com", 3))
+    # and a real WhatsApp call: only wa-wasp relays
+    rows += _meta_call_rows("2026-12-17 14:00",
+        ("edgeray-wa-wasp-shv-01-fra3.facebook.com", 3), ("edgeray-wa-wasp6-shv-01-fra3.facebook.com", 4))
+    calls = activity._merge_calls(rows)
+    assert [(c["service"], c["start"][11:16]) for c in calls] == [("Instagram", "14:15"), ("WhatsApp", "14:00")]
+
+
+def test_usage_by_service_shares_each_hour():
+    traffic = [("2026-12-17 10:00", 1, 100, 1000), ("2026-12-17 11:00", 1, 50, 500)]
+    sites = [("2026-12-17 10:00", 1, "157.240.0.1", 3, "instagram-p3-shv-01-fra3.fbcdn.net"),
+             ("2026-12-17 10:00", 1, "www.gstatic.com", 1, None),
+             ("2026-12-17 11:00", 1, "news.example.co.uk", 5, None)]
+    usage = {r["service"]: (r["up"], r["down"], r["conns"]) for r in activity.usage_by_service(traffic, sites)}
+    assert usage == {"Instagram": (75, 750, 3), "Google": (25, 250, 1), "example.co.uk": (50, 500, 5)}
+    # an hour with traffic but no sites goes to Other
+    assert activity.usage_by_service([("2026-12-17 12:00", 2, 9, 9)], [])[0]["service"] == "Other"

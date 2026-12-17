@@ -1,4 +1,6 @@
 {
+  "activity.usage": "Usage per service (estimate)",
+  "activity.usageHint": "An estimate: Xray counts upload/download per user only, not per site. Each hour's real traffic is shared out by the number of connections to each service, so a video app with few connections can be shown too low.",
   "activity.range.30m": "Last 30 minutes",
   "activity.range.1": "Last hour",
   "activity.range.3": "Last 3 hours",

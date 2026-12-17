@@ -408,11 +408,52 @@ def call_service(host: str, port: int, name: str = "") -> str:
     return "Other app"
 
 
+# Meta's call servers, by reverse DNS name. A call app first pings "edgeray" servers of several
+# apps (an Instagram call also pings edgeray-msgr and edgeray-wa) to pick the fastest, then sends
+# the media through a relay: edge-turnservice-<app> for Instagram/Messenger, wa-wasp for WhatsApp.
+# So relays decide which app it was; pings only count when there is no relay.
+_META_CALL_NAMES = [
+    ("turnservice-instagram", "Instagram", 20),
+    ("turnservice-msgr", "Messenger", 20),
+    ("turnservice-messenger", "Messenger", 20),
+    ("turnservice-facebook", "Messenger", 20),
+    ("wa-wasp", "WhatsApp", 3),
+    ("whatsapp", "WhatsApp", 3),
+    ("-wa-", "WhatsApp", 3),
+    ("edgeray-instagram", "Instagram", 1),
+    ("edgeray-msgr", "Messenger", 0.5),
+]
+
+
+def _meta_call_app(name: str) -> Tuple[str, float]:
+    low = (name or "").lower()
+    for needle, app, weight in _META_CALL_NAMES:
+        if needle in low:
+            return app, weight
+    return "", 0
+
+
 def _merge_calls(rows) -> list:
-    """rows: (slot, node_id, host, port, conns, name) -> calls per service, nearby slots joined."""
+    """rows: (slot, node_id, host, port, conns, name) -> calls per app, nearby slots joined.
+    All Meta servers seen in one slot belong to one call; the app is the one with the strongest
+    signal (relay before pings)."""
     by_service: Dict[str, list] = defaultdict(list)
+    meta: Dict[str, list] = defaultdict(list)
     for slot, node_id, host, port, conns, name in rows:
-        by_service[call_service(host, port, name or "")].append((slot, node_id, conns))
+        service = call_service(host, port, name or "")
+        if service in ("WhatsApp", "Instagram", "Messenger", "WhatsApp / Instagram / Messenger"):
+            meta[slot].append((node_id, conns, name or ""))
+        else:
+            by_service[service].append((slot, node_id, conns))
+    for slot, items in meta.items():
+        score: Dict[str, float] = defaultdict(float)
+        for _, conns, name in items:
+            app, weight = _meta_call_app(name)
+            if app:
+                score[app] += weight * conns
+        service = max(score, key=score.get) if score else "WhatsApp / Instagram / Messenger"
+        for node_id, conns, _ in items:
+            by_service[service].append((slot, node_id, conns))
     calls = []
     gap = timedelta(minutes=CALL_SLOT * 2)
     for service, items in by_service.items():
@@ -445,6 +486,40 @@ def _short_domain(host: str) -> str:
     return two
 
 
+def service_label(host: str, name: str = "") -> str:
+    """The service shown for an address: known service, else the site's domain, else "Other"
+    (the reverse name of an unknown IP is mostly the hosting company, not the site)."""
+    return host_owner(host, name) or ("" if _is_ip(host) else _short_domain(host)) or "Other"
+
+
+def usage_by_service(traffic_rows, site_rows) -> list:
+    """Estimated upload/download per service: each hour's real traffic on a node is shared out by
+    the number of connections to each service in that hour on that node. Xray counts bytes per
+    user only, so this is an estimate (one video connection can carry more than a hundred chats)."""
+    conns: Dict[Tuple[str, int], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for hour, node_id, host, c, name in site_rows:
+        conns[(hour, node_id)][service_label(host, name or "")] += c
+    usage: Dict[str, list] = defaultdict(lambda: [0.0, 0.0, 0])
+    for hour, node_id, up, down in traffic_rows:
+        shares = conns.get((hour, node_id))
+        if not shares:
+            item = usage["Other"]
+            item[0] += up
+            item[1] += down
+            continue
+        total = sum(shares.values())
+        for service, c in shares.items():
+            item = usage[service]
+            item[0] += up * c / total
+            item[1] += down * c / total
+    for (hour, node_id), shares in conns.items():
+        for service, c in shares.items():
+            usage[service][2] += c
+    rows = [{"service": k, "up": int(v[0]), "down": int(v[1]), "conns": v[2]} for k, v in usage.items()]
+    rows.sort(key=lambda r: r["up"] + r["down"], reverse=True)
+    return rows[:60]
+
+
 def using_now(user_id: int, names: Dict[str, str], now: Optional[datetime] = None) -> list:
     """What the user has been using in the last NOW_MINUTES minutes, by service, busiest first."""
     now = now or _now()
@@ -453,9 +528,7 @@ def using_now(user_id: int, names: Dict[str, str], now: Optional[datetime] = Non
         hosts = [(h, v[0], v[1]) for h, v in _recent.get(user_id, {}).items() if v[0] >= since]
     services: Dict[str, list] = {}
     for host, last, conns in hosts:
-        # an unknown address is "Other": its reverse name is mostly the hosting company, not the site
-        label = host_owner(host, names.get(host, "")) or ("" if _is_ip(host) else _short_domain(host))
-        label = label or "Other"
+        label = service_label(host, names.get(host, ""))
         item = services.setdefault(label, [last, 0])
         item[0] = max(item[0], last)
         item[1] += conns
@@ -620,6 +693,11 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
             names.update(conn.execute(
                 f"SELECT ip, name FROM names WHERE ip IN ({','.join('?' * len(chunk))})", chunk).fetchall())
         now_list = using_now(user_id, names, now)
+        usage = usage_by_service(
+            [(r["hour"], r["node_id"], r["up"], r["down"]) for r in traffic],
+            conn.execute(
+                "SELECT s.hour, s.node_id, s.host, s.conns, (SELECT name FROM names WHERE ip = s.host) FROM sites s "
+                "WHERE s.user_id = ? AND s.hour BETWEEN ? AND ?", (user_id, h_since, h_until)).fetchall())
         calls = _merge_calls(conn.execute(
             "SELECT c.slot, c.node_id, c.host, c.port, c.conns, (SELECT name FROM names WHERE ip = c.host) "
             "FROM calls c WHERE c.user_id = ? AND c.slot BETWEEN ? AND ? LIMIT 5000",
@@ -628,4 +706,4 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
         conn.close()
     return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,
             "traffic": traffic, "sites": sites, "ips": ips, "clients": clients, "calls": calls,
-            "now": now_list, "now_minutes": NOW_MINUTES, "server_time": (now or _now()).isoformat(timespec="seconds")}
+            "now": now_list, "usage": usage, "now_minutes": NOW_MINUTES, "server_time": (now or _now()).isoformat(timespec="seconds")}

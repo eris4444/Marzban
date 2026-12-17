@@ -71,6 +71,7 @@ type CallRow = {
   nodes: number[];
 };
 type NowRow = { service: string; last_seen: string; conns: number };
+type UsageRow = { service: string; up: number; down: number; conns: number };
 export type UserActivity = {
   enabled: boolean;
   days: number;
@@ -81,6 +82,7 @@ export type UserActivity = {
   clients: ClientRow[];
   calls: CallRow[];
   now: NowRow[];
+  usage: UsageRow[];
   now_minutes: number;
   server_time: string;
 };
@@ -216,6 +218,11 @@ export const ActivityModal: FC = () => {
   }, [data]);
 
   const dot = " · ";
+  const usageTop = (data?.usage || []).reduce(
+    (best, row) => Math.max(best, row.up + row.down),
+    0
+  );
+  const usageTotal = (data?.usage || []).reduce((sum, row) => sum + row.up + row.down, 0);
   const serverNow = data ? dayjs.utc(data.server_time) : dayjs.utc();
   const activeCalls = (data?.calls || []).filter(
     (c) => serverNow.diff(dayjs.utc(c.end), "minute") <= 0
@@ -349,6 +356,9 @@ export const ActivityModal: FC = () => {
                 </Tab>
                 <Tab flexShrink={0} whiteSpace="nowrap">
                   {t("activity.apps")} ({data.clients.length})
+                </Tab>
+                <Tab flexShrink={0} whiteSpace="nowrap">
+                  {t("activity.usage")}
                 </Tab>
               </TabList>
               <TabPanels>
@@ -576,6 +586,42 @@ export const ActivityModal: FC = () => {
                           <Badge borderRadius="full" px={2} flexShrink={0} title={String(t("activity.updates"))}>
                             {row.count}
                           </Badge>
+                        </HStack>
+                      </Row>
+                    ))
+                  )}
+                </TabPanel>
+                <TabPanel px={0}>
+                  <Text fontSize="xs" color="gray.500" mb={2}>
+                    {t("activity.usageHint")}
+                  </Text>
+                  {(data.usage || []).length === 0 ? (
+                    <Empty text={String(t("activity.nothing"))} />
+                  ) : (
+                    data.usage.map((row) => (
+                      <Row key={row.service}>
+                        <HStack justifyContent="space-between" alignItems="baseline" gap={3}>
+                          <Text fontSize="sm" fontWeight="semibold" minW={0} wordBreak="break-all">
+                            {row.service === "Other" ? t("activity.other") : row.service}
+                          </Text>
+                          <Text fontSize="xs" color="gray.500" flexShrink={0}>
+                            <Ltr>~{Math.round(((row.up + row.down) / (usageTotal || 1)) * 100)}%</Ltr>
+                          </Text>
+                        </HStack>
+                        <Text fontSize="xs" mt={0.5}>
+                          <Text as="span" color="green.500">
+                            ↑ <Ltr>{formatBytes(row.up)}</Ltr>
+                          </Text>
+                          <Text as="span" color="blue.500" ms={3}>
+                            ↓ <Ltr>{formatBytes(row.down)}</Ltr>
+                          </Text>
+                          <Text as="span" color="gray.500" ms={3}>
+                            {row.conns} {t("activity.connections")}
+                          </Text>
+                        </Text>
+                        <HStack gap={0} h="6px" mt={1} dir="ltr" bg="gray.100" _dark={{ bg: "gray.700" }} borderRadius="full" overflow="hidden">
+                          <Box h="full" bg="blue.400" w={`${(row.down / (usageTop || 1)) * 100}%`} />
+                          <Box h="full" bg="green.400" w={`${(row.up / (usageTop || 1)) * 100}%`} />
                         </HStack>
                       </Row>
                     ))
