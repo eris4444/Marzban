@@ -290,6 +290,8 @@ def get_user_activity(
         start.astimezone(timezone.utc).replace(tzinfo=None),
         end.astimezone(timezone.utc).replace(tzinfo=None),
         created_at=dbuser.created_at,
+        last_user_agent=dbuser.sub_last_user_agent or "",
+        last_sub_update=dbuser.sub_updated_at,
     )
     data["nodes"] = nodes
     return data

@@ -7,6 +7,7 @@ every hour (the API never shows rows past the retention either). Sites and IPs c
 access log lines Xray already prints (main core and nodes, the same stream as the dashboard's
 log viewer); nothing is written to disk but the hourly counts.
 """
+import ipaddress
 import logging
 import re
 import sqlite3
@@ -199,6 +200,66 @@ def delete_user(user_id: int, path: str = None):
         conn.close()
 
 
+# --- IP address -> the service it belongs to ------------------------------------------------
+# Many apps (V2Box and others in TUN mode) send IPs instead of names, so known ranges get a label.
+
+_OWNERS = {
+    "Meta (Instagram / WhatsApp / Facebook)": [
+        "31.13.24.0/21", "31.13.64.0/18", "45.64.40.0/22", "57.144.0.0/14", "66.220.144.0/20",
+        "69.63.176.0/20", "69.171.224.0/19", "74.119.76.0/22", "102.132.96.0/20", "103.4.96.0/22",
+        "129.134.0.0/16", "147.75.208.0/20", "157.240.0.0/16", "163.70.128.0/17", "173.252.64.0/18",
+        "179.60.192.0/22", "185.60.216.0/22", "185.89.216.0/22", "204.15.20.0/22",
+        "2a03:2880::/32", "2620:0:1c00::/40"],
+    "Telegram": [
+        "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21", "91.108.56.0/22",
+        "95.161.64.0/20", "149.154.160.0/20", "185.76.151.0/24", "2001:67c:4e8::/48", "2001:b28:f23c::/46"],
+    "Google / YouTube": [
+        "8.8.4.0/24", "8.8.8.0/24", "64.233.160.0/19", "66.102.0.0/20", "66.249.64.0/19", "74.125.0.0/16",
+        "108.177.0.0/17", "142.250.0.0/15", "172.217.0.0/16", "172.253.0.0/16", "173.194.0.0/16",
+        "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+        "2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2a00:1450::/32"],
+    "Cloudflare (CDN, many sites)": [
+        "1.0.0.0/24", "1.1.1.0/24", "104.16.0.0/13", "104.24.0.0/14", "162.158.0.0/15", "172.64.0.0/13",
+        "188.114.96.0/20", "2606:4700::/32", "2803:f800::/32"],
+    "Apple": ["17.0.0.0/8", "2620:149::/32", "2a01:b740::/32"],
+    "Microsoft": ["13.64.0.0/11", "20.0.0.0/8", "40.64.0.0/10", "52.96.0.0/12", "2603:1000::/24"],
+    "GitHub": ["140.82.112.0/20", "185.199.108.0/22", "192.30.252.0/22"],
+    "X (Twitter)": ["104.244.40.0/21", "69.195.160.0/19"],
+}
+_OWNER_NETS = [(ipaddress.ip_network(net), name) for name, nets in _OWNERS.items() for net in nets]
+_DOMAIN_OWNERS = [
+    (("instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "fb.com", "whatsapp.net",
+      "whatsapp.com", "threads.net", "facebook.net"), "Meta (Instagram / WhatsApp / Facebook)"),
+    (("telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe"), "Telegram"),
+    (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "ggpht.com"), "YouTube"),
+    (("google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "gvt1.com", "gvt2.com"), "Google"),
+    (("tiktok.com", "tiktokcdn.com", "tiktokv.com", "byteoversea.com", "ibytedtos.com"), "TikTok"),
+    (("twitter.com", "x.com", "twimg.com"), "X (Twitter)"),
+    (("apple.com", "icloud.com", "mzstatic.com", "apple-dns.net"), "Apple"),
+    (("netflix.com", "nflxvideo.net", "nflximg.net"), "Netflix"),
+    (("spotify.com", "scdn.co", "spotifycdn.com"), "Spotify"),
+    (("snapchat.com", "sc-cdn.net", "snapkit.com"), "Snapchat"),
+    (("discord.com", "discord.gg", "discordapp.com", "discordapp.net"), "Discord"),
+    (("openai.com", "chatgpt.com", "oaiusercontent.com"), "ChatGPT"),
+    (("github.com", "githubusercontent.com"), "GitHub"),
+]
+
+
+def host_owner(host: str) -> str:
+    """The service a site or address belongs to, for the ranges and names above ('' if unknown)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        for suffixes, name in _DOMAIN_OWNERS:
+            if any(host == s or host.endswith("." + s) for s in suffixes):
+                return name
+        return ""
+    for net, name in _OWNER_NETS:
+        if ip.version == net.version and ip in net:
+            return name
+    return ""
+
+
 # --- user agent -> app and operating system --------------------------------------------------
 
 _APPS = [
@@ -303,7 +364,8 @@ def ensure_readers():
 # --- queries for the API ----------------------------------------------------------------------
 
 def user_activity(user_id: int, since: datetime, until: datetime, created_at: Optional[datetime] = None,
-                  path: str = None, now: Optional[datetime] = None) -> dict:
+                  path: str = None, now: Optional[datetime] = None, last_user_agent: str = "",
+                  last_sub_update: Optional[datetime] = None) -> dict:
     flush(path)
     oldest = (now or _now()) - timedelta(days=USER_ACTIVITY_DAYS)
     if since < oldest:
@@ -320,7 +382,8 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
                 "SELECT hour, node_id, up, down FROM traffic WHERE user_id = ? AND hour BETWEEN ? AND ? "
                 "ORDER BY hour", (user_id, h_since, h_until))]
         sites = [
-            {"host": h, "conns": c, "first_hour": f, "last_hour": la, "nodes": sorted({int(x) for x in ns.split(",")})}
+            {"host": h, "owner": host_owner(h), "conns": c, "first_hour": f, "last_hour": la,
+             "nodes": sorted({int(x) for x in ns.split(",")})}
             for h, c, f, la, ns in conn.execute(
                 "SELECT host, SUM(conns), MIN(hour), MAX(hour), GROUP_CONCAT(DISTINCT node_id) FROM sites "
                 "WHERE user_id = ? AND hour BETWEEN ? AND ? GROUP BY host ORDER BY SUM(conns) DESC LIMIT 500",
@@ -339,6 +402,12 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
             app, os_name = parse_client(a)
             clients.append({"user_agent": a, "app": app, "os": os_name, "ip": i,
                             "first_seen": f, "last_seen": la, "count": c})
+        # the panel itself keeps the last subscription update (from before the log was on, too)
+        if last_user_agent and last_sub_update and not any(x["user_agent"] == last_user_agent for x in clients):
+            app, os_name = parse_client(last_user_agent)
+            stamp = last_sub_update.isoformat(timespec="seconds")
+            clients.append({"user_agent": last_user_agent, "app": app, "os": os_name, "ip": "",
+                            "first_seen": stamp, "last_seen": stamp, "count": 1})
     finally:
         conn.close()
     return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,

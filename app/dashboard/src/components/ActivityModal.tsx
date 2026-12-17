@@ -47,6 +47,7 @@ export const ActivityIcon = chakra(GlobeAltIcon, {
 type TrafficRow = { hour: string; node_id: number; up: number; down: number };
 type SiteRow = {
   host: string;
+  owner: string;
   conns: number;
   first_hour: string;
   last_hour: string;
@@ -171,9 +172,19 @@ export const ActivityModal: FC = () => {
     (best, row) => (row.up + row.down > best ? row.up + row.down : best),
     0
   );
-  const sites = (data?.sites || []).filter((row) =>
-    row.host.includes(search.trim().toLowerCase())
+  const query = search.trim().toLowerCase();
+  const sites = (data?.sites || []).filter(
+    (row) =>
+      row.host.includes(query) || (row.owner || "").toLowerCase().includes(query)
   );
+  // connections per service, for the summary above the list
+  const services = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const row of data?.sites || []) {
+      if (row.owner) totals.set(row.owner, (totals.get(row.owner) || 0) + row.conns);
+    }
+    return Array.from(totals.entries()).sort((a, b) => b[1] - a[1]);
+  }, [data]);
 
   return (
     <Modal isOpen={!!user} onClose={onClose} size="3xl" scrollBehavior="inside">
@@ -285,6 +296,23 @@ export const ActivityModal: FC = () => {
                   </VStack>
                 </TabPanel>
                 <TabPanel px={0}>
+                  {services.length > 0 && (
+                    <HStack flexWrap="wrap" gap={2} mb={2}>
+                      {services.map(([name, conns]) => (
+                        <Badge
+                          key={name}
+                          px={2}
+                          py={1}
+                          cursor="pointer"
+                          textTransform="none"
+                          colorScheme={query && name.toLowerCase().includes(query) ? "primary" : "gray"}
+                          onClick={() => setSearch(name.split(" ")[0])}
+                        >
+                          {name}: {conns}
+                        </Badge>
+                      ))}
+                    </HStack>
+                  )}
                   <Input
                     size="sm"
                     mb={2}
@@ -309,7 +337,14 @@ export const ActivityModal: FC = () => {
                         <Tbody>
                           {sites.map((row) => (
                             <Tr key={row.host}>
-                              <Cell ltr>{row.host}</Cell>
+                              <Cell ltr>
+                                {row.host}
+                                {row.owner && (
+                                  <Text as="span" ms={2} color="primary.400" fontWeight="medium">
+                                    {row.owner}
+                                  </Text>
+                                )}
+                              </Cell>
                               <Cell ltr>{row.conns}</Cell>
                               <Cell ltr>{localTime(row.last_hour)}</Cell>
                               <Cell>{row.nodes.map(nodeName).join(", ")}</Cell>

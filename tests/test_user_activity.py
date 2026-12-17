@@ -145,3 +145,30 @@ def test_users_stats_keep_upload_and_download_apart():
     assert sorted((p["uid"], p["value"]) for p in params) == [("13", 100), ("14", 5)]
     assert dict(links) == {"13": [10, 90], "14": [0, 5]}
     assert record_usages.get_users_stats(api) == params  # the old call still works
+
+
+@pytest.mark.parametrize("host, owner", [
+    ("157.240.0.1", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("57.144.244.192", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("2a03:2880:f37a:c0:face:b00c:0:43fe", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("i.instagram.com", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("scontent-fra3-1.cdninstagram.com", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("149.154.167.51", "Telegram"),
+    ("rr3---sn-4g5e6nsz.googlevideo.com", "YouTube"),
+    ("www.gstatic.com", "Google"),
+    ("1.1.1.1", "Cloudflare (CDN, many sites)"),
+    ("notinstagram.com", ""),
+    ("5.6.7.8", ""),
+])
+def test_host_owner(host, owner):
+    assert activity.host_owner(host) == owner
+
+
+def test_last_sub_update_from_the_panel_is_listed(db):
+    data = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW,
+                                  last_user_agent="V2Box 10.2.1/iOS 26.0", last_sub_update=NOW - timedelta(hours=2))
+    assert [(c["app"], c["os"], c["ip"]) for c in data["clients"]] == [("V2Box", "iOS", "")]
+    activity._clients[(13, "V2Box 10.2.1/iOS 26.0", "5.6.7.8")] = ["2026-12-17T10:00:00", "2026-12-17T10:00:00", 1]
+    data = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW,
+                                  last_user_agent="V2Box 10.2.1/iOS 26.0", last_sub_update=NOW - timedelta(hours=2))
+    assert [(c["app"], c["ip"]) for c in data["clients"]] == [("V2Box", "5.6.7.8")]
