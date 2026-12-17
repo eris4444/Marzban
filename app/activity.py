@@ -292,7 +292,7 @@ _DOMAIN_OWNERS = [
 # reverse DNS names of addresses tell Meta's services apart (instagram-p3-shv-01-fra3.fbcdn.net ...)
 _NAME_OWNERS = [
     (("instagram", "edge-ig-", "-ig-"), "Instagram"),
-    (("whatsapp",), "WhatsApp"),
+    (("whatsapp", "-wa-", "wa-wasp"), "WhatsApp"),  # call relays: edgeray-wa-wasp-shv-01-fra3.facebook.com
     (("edge-mqtt", "edge-chat", "messenger"), "Messenger / Facebook"),
     (("edge-star", "star-mini", "edge-dgw", "facebook.com"), "Facebook"),
     (("fbcdn.net",), "Meta (Instagram / WhatsApp / Facebook)"),
@@ -397,9 +397,9 @@ def call_service(host: str, port: int, name: str = "") -> str:
         return "WhatsApp"
     if owner == "Instagram":
         return "Instagram"
-    if owner in ("Facebook", "Messenger / Facebook"):
+    if owner == "Messenger / Facebook":
         return "Messenger"
-    if owner == META or owner.startswith("Meta"):
+    if owner in (META, "Facebook") or owner.startswith("Meta"):
         return "WhatsApp / Instagram / Messenger"
     if owner == "Telegram":
         return "Telegram"

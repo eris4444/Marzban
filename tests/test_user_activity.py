@@ -182,6 +182,9 @@ def test_last_sub_update_from_the_panel_is_listed(db):
     ("whatsapp-chatd-edge-shv-01-lhr6.facebook.com", "WhatsApp"),
     ("whatsapp-cdn-shv-01-fra3.fbcdn.net", "WhatsApp"),
     ("edge-star-shv-01-fra3.facebook.com", "Facebook"),
+    ("edgeray-wa-wasp-shv-01-fra3.facebook.com", "WhatsApp"),
+    ("edgeray-wa-wasp6-shv-01-fra3.facebook.com", "WhatsApp"),
+    ("edge-star-shv-01-waw1.facebook.com", "Facebook"),
     ("edge-mqtt-shv-01-lhr6.facebook.com", "Messenger / Facebook"),
     ("xx-fbcdn-shv-01-fra3.fbcdn.net", "Meta (Instagram / WhatsApp / Facebook)"),
     ("fra16s48-in-f14.1e100.net", "Google / YouTube"),
@@ -263,3 +266,9 @@ def test_using_now(db, monkeypatch):
     assert data["now_minutes"] == activity.NOW_MINUTES
     activity.flush(db, now=NOW + timedelta(minutes=30))  # forgotten after RECENT_KEEP minutes
     assert activity.using_now(13, {}, now=NOW + timedelta(minutes=30)) == []
+
+
+def test_whatsapp_call_relay_names():
+    assert activity.call_service("57.144.249.54", 3478, "edgeray-wa-wasp-shv-01-fra3.facebook.com") == "WhatsApp"
+    # a Meta relay whose name does not say the app is not called Messenger
+    assert activity.call_service("57.144.249.55", 3478, "edgeray-shv-01-fra3.facebook.com") == "WhatsApp / Instagram / Messenger"
