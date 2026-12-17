@@ -252,12 +252,14 @@ def test_using_now(db, monkeypatch):
     activity.add_access_lines(1, line.format("www.tiktok.com:443"), now=NOW - timedelta(hours=1))
     activity.add_access_lines(1, "\n".join([line.format("157.240.0.1:443")] * 3 + [
         line.format("rr3---sn-4g5e6nsz.googlevideo.com:443"), line.format("news.example.co.uk:443"),
-        line.format("203.0.113.5:443")]), now=NOW - timedelta(minutes=2))
+        line.format("203.0.113.5:443"), line.format("198.51.100.7:443")]), now=NOW - timedelta(minutes=2))
+    monkeypatch.setattr(activity, "_reverse", lambda ip: {"157.240.0.1": "instagram-p3-shv-01-fra3.fbcdn.net",
+                                                          "198.51.100.7": "li123-45.members.linode.com"}.get(ip, ""))
     activity.flush(db, now=NOW)
     activity.resolve_names(db)
     data = activity.user_activity(13, NOW - timedelta(hours=1), NOW, path=db, now=NOW)
     assert [(x["service"], x["conns"]) for x in data["now"]] == [
-        ("Instagram", 3), ("YouTube", 1), ("example.co.uk", 1), ("Other", 1)]
+        ("Instagram", 3), ("YouTube", 1), ("example.co.uk", 1), ("Other", 2)]
     assert data["now_minutes"] == activity.NOW_MINUTES
     activity.flush(db, now=NOW + timedelta(minutes=30))  # forgotten after RECENT_KEEP minutes
     assert activity.using_now(13, {}, now=NOW + timedelta(minutes=30)) == []

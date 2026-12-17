@@ -284,6 +284,8 @@ _DOMAIN_OWNERS = [
     (("discord.com", "discord.gg", "discordapp.com", "discordapp.net"), "Discord"),
     (("openai.com", "chatgpt.com", "oaiusercontent.com"), "ChatGPT"),
     (("github.com", "githubusercontent.com"), "GitHub"),
+    (("one.one.one.one", "cloudflare-dns.com"), "Cloudflare DNS (1.1.1.1)"),
+    (("dns.google",), "Google DNS (8.8.8.8)"),
 ]
 
 
@@ -451,8 +453,8 @@ def using_now(user_id: int, names: Dict[str, str], now: Optional[datetime] = Non
         hosts = [(h, v[0], v[1]) for h, v in _recent.get(user_id, {}).items() if v[0] >= since]
     services: Dict[str, list] = {}
     for host, last, conns in hosts:
-        label = host_owner(host, names.get(host, "")) or (
-            _short_domain(names[host]) if names.get(host) else ("" if _is_ip(host) else _short_domain(host)))
+        # an unknown address is "Other": its reverse name is mostly the hosting company, not the site
+        label = host_owner(host, names.get(host, "")) or ("" if _is_ip(host) else _short_domain(host))
         label = label or "Other"
         item = services.setdefault(label, [last, 0])
         item[0] = max(item[0], last)
