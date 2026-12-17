@@ -157,7 +157,8 @@ def test_users_stats_keep_upload_and_download_apart():
     ("149.154.167.51", "Telegram"),
     ("rr3---sn-4g5e6nsz.googlevideo.com", "YouTube"),
     ("www.gstatic.com", "Google"),
-    ("1.1.1.1", "Cloudflare (CDN, many sites)"),
+    ("1.1.1.1", "Cloudflare DNS (1.1.1.1)"),
+    ("104.21.49.121", "Site behind Cloudflare"),
     ("notinstagram.com", ""),
     ("5.6.7.8", ""),
 ])
