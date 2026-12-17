@@ -63,6 +63,14 @@ type ClientRow = {
   last_seen: string;
   count: number;
 };
+type CallRow = {
+  service: string;
+  start: string;
+  end: string;
+  conns: number;
+  nodes: number[];
+};
+type NowRow = { service: string; last_seen: string; conns: number };
 export type UserActivity = {
   enabled: boolean;
   days: number;
@@ -71,9 +79,15 @@ export type UserActivity = {
   sites: SiteRow[];
   ips: IpRow[];
   clients: ClientRow[];
+  calls: CallRow[];
+  now: NowRow[];
+  now_minutes: number;
+  server_time: string;
 };
 
-const RANGES = [6, 24, 72, 96];
+// hours; 0.5 = the last 30 minutes
+const RANGES = [0.5, 1, 3, 6, 24, 72, 96];
+const rangeKey = (hours: number) => (hours < 1 ? "30m" : String(hours));
 
 // times come from the server in UTC without a zone; show them in the browser's time
 const localTime = (value: string) =>
@@ -125,6 +139,7 @@ export const ActivityModal: FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const [search, setSearch] = useState("");
+  const [tick, setTick] = useState(0);
 
   const onClose = () => {
     useDashboard.setState({ activityUser: null });
@@ -134,15 +149,22 @@ export const ActivityModal: FC = () => {
 
   useEffect(() => {
     if (!user) return;
-    setLoading(true);
+    if (tick === 0) setLoading(true);
     setError(false);
     fetch(`/user/${user.username}/activity`, {
-      query: { start: dayjs().subtract(hours, "hour").toISOString() },
+      query: { start: dayjs().subtract(hours * 60, "minute").toISOString() },
     })
       .then((result: UserActivity) => setData(result))
       .catch(() => setError(true))
       .finally(() => setLoading(false));
-  }, [user, hours]);
+  }, [user, hours, tick]);
+
+  // refresh every 30 seconds while open, so "using now" stays current
+  useEffect(() => {
+    if (!user) return;
+    const timer = setInterval(() => setTick((n) => n + 1), 30000);
+    return () => clearInterval(timer);
+  }, [user]);
 
   const nodeName = (id: number) =>
     (data && data.nodes[String(id)]) || `#${id}`;
@@ -194,6 +216,16 @@ export const ActivityModal: FC = () => {
   }, [data]);
 
   const dot = " · ";
+  const serverNow = data ? dayjs.utc(data.server_time) : dayjs.utc();
+  const activeCalls = (data?.calls || []).filter(
+    (c) => serverNow.diff(dayjs.utc(c.end), "minute") <= 0
+  );
+  const callLength = (c: CallRow) => {
+    const minutes = Math.max(dayjs.utc(c.end).diff(dayjs.utc(c.start), "minute"), 1);
+    return minutes >= 60
+      ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+      : `~${minutes}m`;
+  };
 
   return (
     <Modal
@@ -226,7 +258,7 @@ export const ActivityModal: FC = () => {
             >
               {RANGES.map((value) => (
                 <option key={value} value={value}>
-                  {t(`activity.range.${value}`)}
+                  {t(`activity.range.${rangeKey(value)}`)}
                 </option>
               ))}
             </Select>
@@ -234,6 +266,60 @@ export const ActivityModal: FC = () => {
           </HStack>
           {error && <Empty text={String(t("activity.error"))} />}
           {data && !data.enabled && <Empty text={String(t("activity.disabled"))} />}
+          {data && data.enabled && (
+            <Box
+              borderWidth="1px"
+              borderRadius="lg"
+              p={3}
+              mb={3}
+              borderColor={data.now.length ? "green.300" : "gray.200"}
+              _dark={{ borderColor: data.now.length ? "green.600" : "gray.600" }}
+            >
+              <HStack justifyContent="space-between" mb={data.now.length ? 2 : 0}>
+                <HStack gap={2}>
+                  <Box
+                    w="8px"
+                    h="8px"
+                    borderRadius="full"
+                    bg={data.now.length ? "green.400" : "gray.400"}
+                  />
+                  <Text fontSize="sm" fontWeight="semibold">
+                    {data.now.length
+                      ? t("activity.nowUsing", { minutes: data.now_minutes })
+                      : t("activity.nowIdle", { minutes: data.now_minutes })}
+                  </Text>
+                </HStack>
+              </HStack>
+              {activeCalls.map((c) => (
+                <Text key={c.start + c.service} fontSize="sm" color="red.500" fontWeight="semibold" mb={1}>
+                  📞 {t("activity.inCall", { app: c.service })}
+                </Text>
+              ))}
+              {data.now.length > 0 && (
+                <HStack flexWrap="wrap" gap={1.5}>
+                  {data.now.map((row) => (
+                    <Badge
+                      key={row.service}
+                      px={2}
+                      py={1}
+                      borderRadius="full"
+                      textTransform="none"
+                      whiteSpace="normal"
+                      fontWeight="medium"
+                      colorScheme={row.service === "Other" ? "gray" : "green"}
+                    >
+                      {row.service === "Other" ? t("activity.other") : row.service} · {row.conns}
+                    </Badge>
+                  ))}
+                </HStack>
+              )}
+            </Box>
+          )}
+          {data && data.enabled && hours <= 1 && (
+            <Text fontSize="xs" color="gray.500" mb={2}>
+              {t("activity.hourlyNote")}
+            </Text>
+          )}
           {data && data.enabled && (
             <Tabs size="sm" variant="soft-rounded" colorScheme="primary" isLazy>
               <TabList
@@ -248,6 +334,9 @@ export const ActivityModal: FC = () => {
                 </Tab>
                 <Tab flexShrink={0} whiteSpace="nowrap">
                   {t("activity.sites")} ({data.sites.length})
+                </Tab>
+                <Tab flexShrink={0} whiteSpace="nowrap">
+                  {t("activity.calls")} ({data.calls.length})
                 </Tab>
                 <Tab flexShrink={0} whiteSpace="nowrap">
                   {t("activity.ips")} ({new Set(data.ips.map((i) => i.ip)).size})
@@ -378,6 +467,40 @@ export const ActivityModal: FC = () => {
                           <Badge borderRadius="full" px={2} flexShrink={0}>
                             {row.conns}
                           </Badge>
+                        </HStack>
+                      </Row>
+                    ))
+                  )}
+                </TabPanel>
+                <TabPanel px={0}>
+                  <Text fontSize="xs" color="gray.500" mb={2}>
+                    {t("activity.callsHint")}
+                  </Text>
+                  {data.calls.length === 0 ? (
+                    <Empty text={String(t("activity.noCalls"))} />
+                  ) : (
+                    data.calls.map((c) => (
+                      <Row key={c.start + c.service}>
+                        <HStack justifyContent="space-between" alignItems="flex-start" gap={3}>
+                          <Box minW={0} flex={1}>
+                            <Text fontSize="sm" fontWeight="semibold">
+                              📞 {c.service === "Other app" ? t("activity.otherApp") : c.service}
+                            </Text>
+                            <Meta>
+                              <Ltr>
+                                {localTime(c.start)} → {dayjs.utc(c.end).local().format("HH:mm")}
+                              </Ltr>
+                              {dot}
+                              <Ltr>{callLength(c)}</Ltr>
+                              {dot}
+                              {c.nodes.map(nodeName).join(", ")}
+                            </Meta>
+                          </Box>
+                          {activeCalls.includes(c) && (
+                            <Badge colorScheme="red" borderRadius="full" px={2} flexShrink={0}>
+                              {t("activity.live")}
+                            </Badge>
+                          )}
                         </HStack>
                       </Row>
                     ))

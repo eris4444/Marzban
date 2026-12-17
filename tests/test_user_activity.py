@@ -14,18 +14,19 @@ NOW = datetime(2026, 12, 17, 10, 20, 0)
 @pytest.fixture
 def db(tmp_path):
     activity._traffic.clear(), activity._sites.clear(), activity._ips.clear(), activity._clients.clear()
+    activity._calls.clear(), activity._recent.clear()
     return str(tmp_path / "activity.sqlite3")
 
 
 @pytest.mark.parametrize("line, expected", [
     ("2026/12/17 10:20:01.123456 from 5.6.7.8:40312 accepted tcp:www.Google.com:443 [VLESS_WS_443 >> DIRECT] email: 13.sheyda",
-     {"uid": 13, "ip": "5.6.7.8", "host": "www.google.com", "port": "443"}),
+     {"uid": 13, "ip": "5.6.7.8", "host": "www.google.com", "port": "443", "proto": "tcp"}),
     ("2026/12/17 10:20:01 from tcp:5.6.7.8:0 accepted udp:1.1.1.1:53 [VLESS_WS_2086 -> direct] email: 7.bob_2",
-     {"uid": 7, "ip": "5.6.7.8", "host": "1.1.1.1", "port": "53"}),
+     {"uid": 7, "ip": "5.6.7.8", "host": "1.1.1.1", "port": "53", "proto": "udp"}),
     ("2026/12/17 10:20:01 from [2a01:db8::5]:1234 accepted tcp:[2001:db8::1]:443 [in >> out] email: 2.x",
-     {"uid": 2, "ip": "2a01:db8::5", "host": "2001:db8::1", "port": "443"}),
+     {"uid": 2, "ip": "2a01:db8::5", "host": "2001:db8::1", "port": "443", "proto": "tcp"}),
     ("from 5.6.7.8:1 accepted tcp:example.com.:80 [VLESS_WS_443 >> DIRECT] email: 3.a.b",
-     {"uid": 3, "ip": "5.6.7.8", "host": "example.com", "port": "80"}),
+     {"uid": 3, "ip": "5.6.7.8", "host": "example.com", "port": "80", "proto": "tcp"}),
 ])
 def test_parse_access_line(line, expected):
     assert activity.parse_access_line(line) == expected
@@ -201,3 +202,61 @@ def test_names_are_resolved_and_listed(db, monkeypatch):
     assert got["157.240.0.1"] == ("instagram-p3-shv-01-fra3.fbcdn.net", "Instagram")
     assert got["157.240.0.2"] == ("", "Meta (Instagram / WhatsApp / Facebook)")
     assert got["example.com"] == ("", "")
+
+
+def _udp(dst, uid=13):
+    return f"2026/12/17 12:10:00 from 5.6.7.8:1000 accepted udp:{dst} [VLESS_WS_443 >> DIRECT] email: {uid}.bob"
+
+
+def test_calls_are_found_and_joined(db, monkeypatch):
+    monkeypatch.setattr(activity, "_reverse", lambda ip: {"157.240.0.9": "whatsapp-chatd-edge-shv-01-lhr6.facebook.com"}.get(ip, ""))
+    t0 = NOW - timedelta(hours=2)
+    # WhatsApp call: 12 minutes of UDP 3478 to a Meta relay
+    for minute in (0, 4, 8, 12):
+        activity.add_access_lines(1, _udp("157.240.0.9:3478"), now=t0 + timedelta(minutes=minute))
+    # Telegram call an hour later
+    activity.add_access_lines(2, _udp("91.108.56.130:599"), now=t0 + timedelta(hours=1))
+    # not calls: QUIC to Instagram, DNS, TCP to Telegram, UDP to an unknown host on a random port
+    activity.add_access_lines(1, _udp("157.240.0.1:443") + "\n" + _udp("1.1.1.1:53") + "\n" + _udp("203.0.113.5:40000")
+                              + "\n" + _udp("149.154.167.51:443").replace("udp:", "tcp:"), now=t0)
+    activity.flush(db, now=NOW)
+    activity.resolve_names(db)
+    calls = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW)["calls"]
+    assert [(c["service"], c["nodes"]) for c in calls] == [("Telegram", [2]), ("WhatsApp", [1])]
+    whatsapp = calls[1]
+    start = activity._slot(t0)
+    assert whatsapp["start"].startswith(start.replace(" ", "T"))
+    assert whatsapp["conns"] == 4
+    assert datetime.fromisoformat(whatsapp["end"]) - datetime.fromisoformat(whatsapp["start"]) == timedelta(minutes=15)
+    # a stun server of an unknown app counts as a call of some other app
+    assert activity.call_service("203.0.113.5", 3478) == "Other app"
+    assert activity.is_call_candidate("203.0.113.5", 3478) and not activity.is_call_candidate("203.0.113.5", 40000)
+
+
+def test_calls_follow_retention_and_user_delete(db):
+    activity.add_access_lines(1, _udp("91.108.56.130:599"), now=NOW - timedelta(days=6))
+    activity.add_access_lines(1, _udp("91.108.56.130:599"), now=NOW - timedelta(hours=1))
+    activity.flush(db, now=NOW, purge=True)
+    conn = activity.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 1
+    activity.delete_user(13, path=db)
+    assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
+
+
+def test_using_now(db, monkeypatch):
+    monkeypatch.setattr(activity, "_now", lambda: NOW)
+    monkeypatch.setattr(activity, "_reverse", lambda ip: {"157.240.0.1": "instagram-p3-shv-01-fra3.fbcdn.net"}.get(ip, ""))
+    line = "from 5.6.7.8:1 accepted tcp:{} [A >> B] email: 13.s"
+    # an hour ago: not "now"
+    activity.add_access_lines(1, line.format("www.tiktok.com:443"), now=NOW - timedelta(hours=1))
+    activity.add_access_lines(1, "\n".join([line.format("157.240.0.1:443")] * 3 + [
+        line.format("rr3---sn-4g5e6nsz.googlevideo.com:443"), line.format("news.example.co.uk:443"),
+        line.format("203.0.113.5:443")]), now=NOW - timedelta(minutes=2))
+    activity.flush(db, now=NOW)
+    activity.resolve_names(db)
+    data = activity.user_activity(13, NOW - timedelta(hours=1), NOW, path=db, now=NOW)
+    assert [(x["service"], x["conns"]) for x in data["now"]] == [
+        ("Instagram", 3), ("YouTube", 1), ("example.co.uk", 1), ("Other", 1)]
+    assert data["now_minutes"] == activity.NOW_MINUTES
+    activity.flush(db, now=NOW + timedelta(minutes=30))  # forgotten after RECENT_KEEP minutes
+    assert activity.using_now(13, {}, now=NOW + timedelta(minutes=30)) == []

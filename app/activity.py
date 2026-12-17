@@ -29,6 +29,10 @@ _traffic: Dict[Tuple[str, int, int], list] = defaultdict(lambda: [0, 0])       #
 _sites: Dict[Tuple[str, int, int, str], int] = defaultdict(int)               # (hour, uid, node, host) -> connections
 _ips: Dict[Tuple[int, str, int], list] = {}                                   # (uid, ip, node) -> [first, last, connections]
 _clients: Dict[Tuple[int, str, str], list] = {}                               # (uid, ua, ip) -> [first, last, count]
+_calls: Dict[Tuple[str, int, int, str, int], int] = defaultdict(int)         # (slot, uid, node, host, port) -> connections
+_recent: Dict[int, Dict[str, list]] = defaultdict(dict)                      # uid -> host -> [last, connections] (memory only)
+NOW_MINUTES = 5    # "using right now" = seen in the last minutes
+RECENT_KEEP = 10   # minutes kept in memory for that
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS traffic (hour TEXT, user_id INTEGER, node_id INTEGER, up INTEGER, down INTEGER,
@@ -40,14 +44,17 @@ CREATE TABLE IF NOT EXISTS ips (user_id INTEGER, ip TEXT, node_id INTEGER, first
 CREATE TABLE IF NOT EXISTS clients (user_id INTEGER, user_agent TEXT, ip TEXT, first_seen TEXT, last_seen TEXT,
     count INTEGER, PRIMARY KEY (user_id, user_agent, ip));
 CREATE TABLE IF NOT EXISTS names (ip TEXT PRIMARY KEY, name TEXT, checked TEXT);
+CREATE TABLE IF NOT EXISTS calls (slot TEXT, user_id INTEGER, node_id INTEGER, host TEXT, port INTEGER,
+    conns INTEGER, PRIMARY KEY (slot, user_id, node_id, host, port));
 CREATE INDEX IF NOT EXISTS sites_user ON sites (user_id, hour);
+CREATE INDEX IF NOT EXISTS calls_user ON calls (user_id, slot);
 CREATE INDEX IF NOT EXISTS traffic_user ON traffic (user_id, hour);
 """
 
 # 2026/12/17 13:00:01.123456 from 1.2.3.4:5555 accepted tcp:www.google.com:443 [VLESS_WS_443 >> DIRECT] email: 13.bob
 ACCESS_RE = re.compile(
     r"\bfrom (?:(?:tcp|udp):)?(?P<src>\S+) accepted "
-    r"(?:(?:tcp|udp):)?(?P<dst>\S+) \[[^\]]*\] email: (?P<uid>\d+)\."
+    r"(?:(?P<proto>tcp|udp):)?(?P<dst>\S+) \[[^\]]*\] email: (?P<uid>\d+)\."
 )
 
 
@@ -57,6 +64,13 @@ def _now() -> datetime:
 
 def _hour(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:00")
+
+
+CALL_SLOT = 5  # minutes
+
+
+def _slot(dt: datetime) -> str:
+    return dt.replace(minute=dt.minute - dt.minute % CALL_SLOT).strftime("%Y-%m-%d %H:%M")
 
 
 def _split_host_port(value: str) -> Tuple[str, str]:
@@ -78,13 +92,14 @@ def parse_access_line(line: str) -> Optional[dict]:
         return None
     src, _ = _split_host_port(m.group("src"))
     dst, port = _split_host_port(m.group("dst"))
-    return {"uid": int(m.group("uid")), "ip": src, "host": dst.lower().rstrip("."), "port": port}
+    return {"uid": int(m.group("uid")), "ip": src, "host": dst.lower().rstrip("."), "port": port,
+            "proto": m.group("proto") or "tcp"}
 
 
 def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
     """Feed raw log text (one or many lines) from one core."""
     now = now or _now()
-    hour, stamp = _hour(now), now.isoformat(timespec="seconds")
+    hour, stamp, slot = _hour(now), now.isoformat(timespec="seconds"), _slot(now)
     with _lock:
         for line in text.splitlines():
             if " accepted " not in line:
@@ -95,6 +110,15 @@ def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
             uid = item["uid"]
             if item["host"]:
                 _sites[(hour, uid, node_id, item["host"])] += 1
+                recent = _recent[uid].get(item["host"])
+                if recent:
+                    recent[0] = now
+                    recent[1] += 1
+                else:
+                    _recent[uid][item["host"]] = [now, 1]
+                port = int(item["port"]) if item["port"].isdigit() else 0
+                if item["proto"] == "udp" and is_call_candidate(item["host"], port):
+                    _calls[(slot, uid, node_id, item["host"], port)] += 1
             if item["ip"]:
                 key = (uid, item["ip"], node_id)
                 rec = _ips.get(key)
@@ -152,8 +176,16 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
     """Write what was gathered since the last flush; with `purge` also delete rows past the retention."""
     with _lock:
         traffic, sites, ips, clients = dict(_traffic), dict(_sites), dict(_ips), dict(_clients)
-        _traffic.clear(), _sites.clear(), _ips.clear(), _clients.clear()
-    now = now or _now()
+        calls = dict(_calls)
+        _traffic.clear(), _sites.clear(), _ips.clear(), _clients.clear(), _calls.clear()
+        now = now or _now()
+        old = now - timedelta(minutes=RECENT_KEEP)
+        for uid in list(_recent):
+            hosts = _recent[uid]
+            for host in [h for h, v in hosts.items() if v[0] < old]:
+                del hosts[host]
+            if not hosts:
+                del _recent[uid]
     cutoff = now - timedelta(days=USER_ACTIVITY_DAYS)
     conn = connect(path)
     try:
@@ -174,12 +206,17 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
                 "INSERT INTO clients VALUES (?,?,?,?,?,?) ON CONFLICT(user_id, user_agent, ip) "
                 "DO UPDATE SET last_seen = excluded.last_seen, count = count + excluded.count",
                 [(u, a, i, v[0], v[1], v[2]) for (u, a, i), v in clients.items()])
+            conn.executemany(
+                "INSERT INTO calls VALUES (?,?,?,?,?,?) ON CONFLICT(slot, user_id, node_id, host, port) "
+                "DO UPDATE SET conns = conns + excluded.conns",
+                [(sl, u, n, h, po, c) for (sl, u, n, h, po), c in calls.items()])
             if purge:
                 conn.execute("DELETE FROM traffic WHERE hour < ?", (_hour(cutoff),))
                 conn.execute("DELETE FROM sites WHERE hour < ?", (_hour(cutoff),))
                 conn.execute("DELETE FROM ips WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
                 conn.execute("DELETE FROM clients WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
                 conn.execute("DELETE FROM names WHERE checked < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM calls WHERE slot < ?", (_slot(cutoff),))
     finally:
         conn.close()
 
@@ -187,7 +224,8 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
 def delete_user(user_id: int, path: str = None):
     """Forget a deleted user's activity, so a later user with the same id starts clean."""
     with _lock:
-        for store in (_traffic, _sites):
+        _recent.pop(user_id, None)
+        for store in (_traffic, _sites, _calls):
             for key in [k for k in store if k[1] == user_id]:
                 del store[key]
         for store in (_ips, _clients):
@@ -196,7 +234,7 @@ def delete_user(user_id: int, path: str = None):
     conn = connect(path)
     try:
         with conn:
-            for table in ("traffic", "sites", "ips", "clients"):
+            for table in ("traffic", "sites", "ips", "clients", "calls"):
                 conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
     finally:
         conn.close()
@@ -312,7 +350,8 @@ def resolve_names(path: str = None, limit: int = 120):
     try:
         since = _hour(_now() - timedelta(hours=6))
         todo = [h for (h,) in conn.execute(
-            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) LIMIT ?",
+            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) "
+            "ORDER BY host IN (SELECT host FROM calls) DESC LIMIT ?",
             (since, limit * 4)) if _is_ip(h)][:limit]
         if not todo:
             return
@@ -326,6 +365,98 @@ def resolve_names(path: str = None, limit: int = 120):
             conn.executemany("INSERT OR REPLACE INTO names VALUES (?,?,?)", rows)
     finally:
         conn.close()
+
+
+# --- calls -------------------------------------------------------------------------------------
+# Voice and video calls go over UDP to the app's call servers (relays / STUN), while chat, feeds and
+# video streams use TCP or QUIC (UDP 443). So UDP to a messenger's servers on another port means a
+# call was made. Only whether and when: Xray logs no per-connection bytes or duration, so voice and
+# video look the same, and direct peer-to-peer calls go to the other person's IP, not a known server.
+
+_STUN_PORTS = {3478, 3479, 5349} | set(range(19302, 19310))
+_NOT_CALL_PORTS = {443, 80, 53, 853, 123, 5353}
+META = "Meta (Instagram / WhatsApp / Facebook)"
+
+
+def is_call_candidate(host: str, port: int) -> bool:
+    if port in _NOT_CALL_PORTS:
+        return False
+    owner = host_owner(host)
+    if owner in (META, "Telegram"):
+        return True
+    return port in _STUN_PORTS
+
+
+def call_service(host: str, port: int, name: str = "") -> str:
+    owner = host_owner(host, name)
+    if owner == "WhatsApp":
+        return "WhatsApp"
+    if owner == "Instagram":
+        return "Instagram"
+    if owner in ("Facebook", "Messenger / Facebook"):
+        return "Messenger"
+    if owner == META or owner.startswith("Meta"):
+        return "WhatsApp / Instagram / Messenger"
+    if owner == "Telegram":
+        return "Telegram"
+    if owner.startswith("Google"):
+        return "Google Meet"
+    return "Other app"
+
+
+def _merge_calls(rows) -> list:
+    """rows: (slot, node_id, host, port, conns, name) -> calls per service, nearby slots joined."""
+    by_service: Dict[str, list] = defaultdict(list)
+    for slot, node_id, host, port, conns, name in rows:
+        by_service[call_service(host, port, name or "")].append((slot, node_id, conns))
+    calls = []
+    gap = timedelta(minutes=CALL_SLOT * 2)
+    for service, items in by_service.items():
+        items.sort()
+        current = None
+        for slot, node_id, conns in items:
+            start = datetime.strptime(slot, "%Y-%m-%d %H:%M")
+            if current and start - current["_last"] <= gap:
+                current["_last"] = start
+                current["conns"] += conns
+                current["nodes"].add(node_id)
+                continue
+            current = {"service": service, "_first": start, "_last": start, "conns": conns, "nodes": {node_id}}
+            calls.append(current)
+    for c in calls:
+        c["start"] = c.pop("_first").isoformat(timespec="seconds")
+        c["end"] = (c.pop("_last") + timedelta(minutes=CALL_SLOT)).isoformat(timespec="seconds")
+        c["nodes"] = sorted(c["nodes"])
+    return sorted(calls, key=lambda c: c["start"], reverse=True)
+
+
+def _short_domain(host: str) -> str:
+    parts = host.split(".")
+    if _is_ip(host) or len(parts) <= 2:
+        return host
+    two = ".".join(parts[-2:])
+    # example.co.uk, example.com.tr ...
+    if len(parts[-2]) <= 3 and len(parts[-1]) == 2 and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return two
+
+
+def using_now(user_id: int, names: Dict[str, str], now: Optional[datetime] = None) -> list:
+    """What the user has been using in the last NOW_MINUTES minutes, by service, busiest first."""
+    now = now or _now()
+    since = now - timedelta(minutes=NOW_MINUTES)
+    with _lock:
+        hosts = [(h, v[0], v[1]) for h, v in _recent.get(user_id, {}).items() if v[0] >= since]
+    services: Dict[str, list] = {}
+    for host, last, conns in hosts:
+        label = host_owner(host, names.get(host, "")) or (
+            _short_domain(names[host]) if names.get(host) else ("" if _is_ip(host) else _short_domain(host)))
+        label = label or "Other"
+        item = services.setdefault(label, [last, 0])
+        item[0] = max(item[0], last)
+        item[1] += conns
+    return [{"service": k, "last_seen": v[0].isoformat(timespec="seconds"), "conns": v[1]}
+            for k, v in sorted(services.items(), key=lambda kv: (kv[0] == "Other", -kv[1][1]))][:12]
 
 
 # --- user agent -> app and operating system --------------------------------------------------
@@ -477,7 +608,20 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
             stamp = last_sub_update.isoformat(timespec="seconds")
             clients.append({"user_agent": last_user_agent, "app": app, "os": os_name, "ip": "",
                             "first_seen": stamp, "last_seen": stamp, "count": 1})
+        with _lock:
+            recent_hosts = list(_recent.get(user_id, {}))
+        names = {}
+        for i in range(0, len(recent_hosts), 400):
+            chunk = recent_hosts[i:i + 400]
+            names.update(conn.execute(
+                f"SELECT ip, name FROM names WHERE ip IN ({','.join('?' * len(chunk))})", chunk).fetchall())
+        now_list = using_now(user_id, names, now)
+        calls = _merge_calls(conn.execute(
+            "SELECT c.slot, c.node_id, c.host, c.port, c.conns, (SELECT name FROM names WHERE ip = c.host) "
+            "FROM calls c WHERE c.user_id = ? AND c.slot BETWEEN ? AND ? LIMIT 5000",
+            (user_id, _slot(since), _slot(until))))
     finally:
         conn.close()
     return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,
-            "traffic": traffic, "sites": sites, "ips": ips, "clients": clients}
+            "traffic": traffic, "sites": sites, "ips": ips, "clients": clients, "calls": calls,
+            "now": now_list, "now_minutes": NOW_MINUTES, "server_time": (now or _now()).isoformat(timespec="seconds")}
