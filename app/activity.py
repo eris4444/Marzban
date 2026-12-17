@@ -244,7 +244,8 @@ def delete_user(user_id: int, path: str = None):
 # Many apps (V2Box and others in TUN mode) send IPs instead of names, so known ranges get a label.
 
 _OWNERS = {
-    "Meta (Instagram / WhatsApp / Facebook)": [
+    # shared by Instagram, WhatsApp, Messenger and Facebook: the address alone does not say which app
+    "Meta (shared servers)": [
         "31.13.24.0/21", "31.13.64.0/18", "45.64.40.0/22", "57.144.0.0/14", "66.220.144.0/20",
         "69.63.176.0/20", "69.171.224.0/19", "74.119.76.0/22", "102.132.96.0/20", "103.4.96.0/22",
         "129.134.0.0/16", "147.75.208.0/20", "157.240.0.0/16", "163.70.128.0/17", "173.252.64.0/18",
@@ -270,8 +271,14 @@ _OWNERS = {
 }
 _OWNER_NETS = [(ipaddress.ip_network(net), name) for name, nets in _OWNERS.items() for net in nets]
 _DOMAIN_OWNERS = [
-    (("instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net", "fb.com", "whatsapp.net",
-      "whatsapp.com", "threads.net", "facebook.net"), "Meta (Instagram / WhatsApp / Facebook)"),
+    # only the Facebook site/app itself; graph/gateway/edge-* .facebook.com serve every Meta app
+    (("www.facebook.com", "m.facebook.com", "web.facebook.com", "mbasic.facebook.com",
+      "touch.facebook.com", "fb.com"), "Facebook"),
+    (("messenger.com",), "Messenger"),
+    (("instagram.com", "cdninstagram.com"), "Instagram"),
+    (("whatsapp.net", "whatsapp.com"), "WhatsApp"),
+    (("threads.net", "threads.com"), "Threads"),
+    (("facebook.com", "fbcdn.net", "facebook.net", "fbsbx.com"), "Meta (shared servers)"),
     (("telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe"), "Telegram"),
     (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "ggpht.com"), "YouTube"),
     (("google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "gvt1.com", "gvt2.com"), "Google"),
@@ -293,9 +300,9 @@ _DOMAIN_OWNERS = [
 _NAME_OWNERS = [
     (("instagram", "edge-ig-", "-ig-"), "Instagram"),
     (("whatsapp", "-wa-", "wa-wasp"), "WhatsApp"),  # call relays: edgeray-wa-wasp-shv-01-fra3.facebook.com
-    (("edge-mqtt", "edge-chat", "messenger"), "Messenger / Facebook"),
-    (("edge-star", "star-mini", "edge-dgw", "facebook.com"), "Facebook"),
-    (("fbcdn.net",), "Meta (Instagram / WhatsApp / Facebook)"),
+    (("messenger",), "Messenger"),
+    # edge-star, edge-dgw, edge-mqtt, graph ... are used by every Meta app, not only Facebook
+    (("facebook.com", "fbcdn.net", "facebook.net"), "Meta (shared servers)"),
     (("1e100.net",), "Google / YouTube"),
     (("telegram",), "Telegram"),
     (("amazonaws.com",), "Site on Amazon AWS"),
@@ -320,9 +327,10 @@ def host_owner(host: str, name: str = "") -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        for suffixes, name in _DOMAIN_OWNERS:
+        for suffixes, owner in _DOMAIN_OWNERS:
             if any(host == s or host.endswith("." + s) for s in suffixes):
-                return name
+                # instagram.ftia13-1.fna.fbcdn.net: the name itself can say the app
+                return (name_owner(host) or owner) if owner == META else owner
         return ""
     for net, name in _OWNER_NETS:
         if ip.version == net.version and ip in net:
@@ -379,7 +387,7 @@ def resolve_names(path: str = None, limit: int = 120):
 
 _STUN_PORTS = {3478, 3479, 5349} | set(range(19302, 19310))
 _NOT_CALL_PORTS = {443, 80, 53, 853, 123, 5353}
-META = "Meta (Instagram / WhatsApp / Facebook)"
+META = "Meta (shared servers)"
 
 
 def is_call_candidate(host: str, port: int) -> bool:
@@ -397,7 +405,7 @@ def call_service(host: str, port: int, name: str = "") -> str:
         return "WhatsApp"
     if owner == "Instagram":
         return "Instagram"
-    if owner == "Messenger / Facebook":
+    if owner == "Messenger":
         return "Messenger"
     if owner in (META, "Facebook") or owner.startswith("Meta"):
         return "WhatsApp / Instagram / Messenger"

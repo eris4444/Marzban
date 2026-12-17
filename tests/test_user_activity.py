@@ -149,11 +149,18 @@ def test_users_stats_keep_upload_and_download_apart():
 
 
 @pytest.mark.parametrize("host, owner", [
-    ("157.240.0.1", "Meta (Instagram / WhatsApp / Facebook)"),
-    ("57.144.244.192", "Meta (Instagram / WhatsApp / Facebook)"),
-    ("2a03:2880:f37a:c0:face:b00c:0:43fe", "Meta (Instagram / WhatsApp / Facebook)"),
-    ("i.instagram.com", "Meta (Instagram / WhatsApp / Facebook)"),
-    ("scontent-fra3-1.cdninstagram.com", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("157.240.0.1", "Meta (shared servers)"),
+    ("57.144.244.192", "Meta (shared servers)"),
+    ("2a03:2880:f37a:c0:face:b00c:0:43fe", "Meta (shared servers)"),
+    ("i.instagram.com", "Instagram"),
+    ("scontent-fra3-1.cdninstagram.com", "Instagram"),
+    ("instagram.ftia13-1.fna.fbcdn.net", "Instagram"),
+    ("graph.facebook.com", "Meta (shared servers)"),
+    ("z-m-gateway.facebook.com", "Meta (shared servers)"),
+    ("connect.facebook.net", "Meta (shared servers)"),
+    ("www.facebook.com", "Facebook"),
+    ("web.facebook.com", "Facebook"),
+    ("g.whatsapp.net", "WhatsApp"),
     ("149.154.167.51", "Telegram"),
     ("rr3---sn-4g5e6nsz.googlevideo.com", "YouTube"),
     ("www.gstatic.com", "Google"),
@@ -181,12 +188,14 @@ def test_last_sub_update_from_the_panel_is_listed(db):
     ("edge-ig-dgw-shv-01-lhr6.facebook.com", "Instagram"),
     ("whatsapp-chatd-edge-shv-01-lhr6.facebook.com", "WhatsApp"),
     ("whatsapp-cdn-shv-01-fra3.fbcdn.net", "WhatsApp"),
-    ("edge-star-shv-01-fra3.facebook.com", "Facebook"),
+    ("edge-star-shv-01-fra3.facebook.com", "Meta (shared servers)"),
     ("edgeray-wa-wasp-shv-01-fra3.facebook.com", "WhatsApp"),
     ("edgeray-wa-wasp6-shv-01-fra3.facebook.com", "WhatsApp"),
-    ("edge-star-shv-01-waw1.facebook.com", "Facebook"),
-    ("edge-mqtt-shv-01-lhr6.facebook.com", "Messenger / Facebook"),
-    ("xx-fbcdn-shv-01-fra3.fbcdn.net", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("edge-star-shv-01-waw1.facebook.com", "Meta (shared servers)"),
+    ("edge-mqtt-shv-01-lhr6.facebook.com", "Meta (shared servers)"),
+    ("edge-dgw-shv-01-lhr6.facebook.com", "Meta (shared servers)"),
+    ("whatsapp-chatd-igd-p3-edge2-shv-01-lhr6.facebook.com", "WhatsApp"),
+    ("xx-fbcdn-shv-01-fra3.fbcdn.net", "Meta (shared servers)"),
     ("fra16s48-in-f14.1e100.net", "Google / YouTube"),
 ])
 def test_reverse_names_tell_services_apart(name, owner):
@@ -204,7 +213,7 @@ def test_names_are_resolved_and_listed(db, monkeypatch):
     data = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW)
     got = {s["host"]: (s["name"], s["owner"]) for s in data["sites"]}
     assert got["157.240.0.1"] == ("instagram-p3-shv-01-fra3.fbcdn.net", "Instagram")
-    assert got["157.240.0.2"] == ("", "Meta (Instagram / WhatsApp / Facebook)")
+    assert got["157.240.0.2"] == ("", "Meta (shared servers)")
     assert got["example.com"] == ("", "")
 
 
