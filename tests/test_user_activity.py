@@ -14,7 +14,7 @@ NOW = datetime(2026, 12, 17, 10, 20, 0)
 @pytest.fixture
 def db(tmp_path):
     activity._traffic.clear(), activity._sites.clear(), activity._ips.clear(), activity._clients.clear()
-    activity._calls.clear(), activity._recent.clear(), activity._call_traffic.clear()
+    activity._calls.clear(), activity._recent.clear(), activity._call_traffic.clear(), activity._bursts.clear(), activity._call_starts.clear()
     return str(tmp_path / "activity.sqlite3")
 
 
@@ -328,7 +328,7 @@ def test_call_end_and_kind_from_call_traffic():
     assert call["start"] == "2026-12-17T14:00:12"
     assert call["end"] == "2026-12-17T14:07:12"
     assert call["kind"] == "voice" and call["up"] == 14 * 150_000
-    # video: ~80 KB/s each way for 3 minutes
+    # video: ~80 KB/s each way for 3 minutes (from the sample after the start on)
     (call,) = activity._merge_calls(rows, {1: _sample(t0, 180, 80_000)})
     assert call["kind"] == "video" and call["end"] == "2026-12-17T14:03:12"
     # no call traffic counted (older panel, other first outbound): the 5-minute slot as before
@@ -387,3 +387,36 @@ def test_outbound_stats_feed_call_traffic():
     params = record_usages.get_outbounds_stats(api, calls)
     assert calls == [7, 9]
     assert sum(p["up"] + p["down"] for p in params) == 116  # node totals still count everything
+
+
+def test_back_to_back_voice_then_video_from_real_data(db):
+    """The user's real test (UTC): WhatsApp voice at 16:39, video at 16:41, no quiet time between."""
+    def at(hms):
+        return datetime.fromisoformat("2026-12-17T" + hms)
+    wa = "57.144.245.54:3478"
+    lines = ["16:39:23"] * 2 + ["16:39:25", "16:39:30", "16:39:38", "16:39:45", "16:39:53",
+             "16:40:12", "16:41:38", "16:41:40", "16:41:45", "16:41:52", "16:42:00", "16:42:14"]
+    for hms in lines:
+        activity.add_access_lines(1, _udp(wa), now=at(hms))
+    for ts, up, down in [("16:39:24", 3720, 732), ("16:39:55", 10397, 6861), ("16:40:25", 6334, 5031),
+                         ("16:40:55", 8666, 4608), ("16:41:25", 18507, 7580), ("16:41:55", 187410, 156234),
+                         ("16:42:24", 922502, 422664), ("16:42:54", 4866, 291890)]:
+        activity.add_call_traffic(1, up, down, now=at(ts))
+    activity.flush(db, now=at("16:45:00"))
+    calls = activity.user_activity(13, at("16:00:00"), at("16:45:00"), path=db, now=at("16:45:00"))["calls"]
+    got = [(c["kind"], c["start"][11:], c["end"][11:]) for c in calls]
+    assert got == [("video", "16:41:38", "16:42:54"), ("voice", "16:39:23", "16:41:38")]
+
+
+def test_one_long_call_is_not_split_by_single_lines(db):
+    t0 = NOW - timedelta(minutes=30)
+    for sec in (0, 1, 2, 5):                      # setup burst
+        activity.add_access_lines(1, _udp("91.108.56.130:599"), now=t0 + timedelta(seconds=sec))
+    for minute in (3, 6, 9):                      # the odd new flow during the call
+        activity.add_access_lines(1, _udp("91.108.56.130:599"), now=t0 + timedelta(minutes=minute))
+    for s in range(30, 601, 30):
+        activity.add_call_traffic(1, 4000 * 30, 4000 * 30, now=t0 + timedelta(seconds=s))
+    activity.flush(db, now=NOW)
+    calls = activity.user_activity(13, NOW - timedelta(hours=1), NOW, path=db, now=NOW)["calls"]
+    assert [(c["kind"], c["start"], c["end"]) for c in calls] == [
+        ("voice", t0.isoformat(timespec="seconds"), (t0 + timedelta(seconds=600)).isoformat(timespec="seconds"))]

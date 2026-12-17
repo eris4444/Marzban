@@ -32,6 +32,8 @@ _ips: Dict[Tuple[int, str, int], list] = {}                                   # 
 _clients: Dict[Tuple[int, str, str], list] = {}                               # (uid, ua, ip) -> [first, last, count]
 _calls: Dict[Tuple[str, int, int, str, int], list] = {}                    # (slot, uid, node, host, port) -> [conns, first, last]
 _call_traffic: Dict[Tuple[str, int], list] = {}                              # (time, node) -> [up, down] of the calls outbound
+_bursts: Dict[Tuple[int, int], list] = {}                                    # (uid, node) -> [first, last, lines, saved]
+_call_starts: list = []                                                      # (uid, node, time) a call was set up
 _recent: Dict[int, Dict[str, list]] = defaultdict(dict)                      # uid -> host -> [last, connections] (memory only)
 NOW_MINUTES = 5    # "using right now" = seen in the last minutes
 RECENT_KEEP = 10   # minutes kept in memory for that
@@ -50,6 +52,8 @@ CREATE TABLE IF NOT EXISTS calls (slot TEXT, user_id INTEGER, node_id INTEGER, h
     conns INTEGER, PRIMARY KEY (slot, user_id, node_id, host, port));
 CREATE INDEX IF NOT EXISTS sites_user ON sites (user_id, hour);
 CREATE INDEX IF NOT EXISTS calls_user ON calls (user_id, slot);
+CREATE TABLE IF NOT EXISTS call_starts (user_id INTEGER, node_id INTEGER, ts TEXT,
+    PRIMARY KEY (user_id, node_id, ts));
 CREATE TABLE IF NOT EXISTS call_traffic (ts TEXT, node_id INTEGER, up INTEGER, down INTEGER, PRIMARY KEY (ts, node_id));
 CREATE INDEX IF NOT EXISTS traffic_user ON traffic (user_id, hour);
 """
@@ -127,6 +131,7 @@ def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
                         rec[2] = stamp
                     else:
                         _calls[(slot, uid, node_id, item["host"], port)] = [1, stamp, stamp]
+                    _note_burst(uid, node_id, now)
             if item["ip"]:
                 key = (uid, item["ip"], node_id)
                 rec = _ips.get(key)
@@ -135,6 +140,24 @@ def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
                     rec[2] += 1
                 else:
                     _ips[key] = [stamp, stamp, 1]
+
+
+BURST_GAP = 20     # seconds between call lines of one burst
+BURST_LINES = 3    # a call setup opens several flows (relays and pings) within seconds
+
+
+def _note_burst(uid: int, node_id: int, now: datetime):
+    """A new call shows up as a burst of new UDP flows to call servers; a call going on only
+    opens one now and then. Bursts mark where one call ends and the next begins. (Under _lock.)"""
+    burst = _bursts.get((uid, node_id))
+    if burst and (now - burst[1]).total_seconds() <= BURST_GAP:
+        burst[1] = now
+        burst[2] += 1
+    else:
+        burst = _bursts[(uid, node_id)] = [now, now, 1, False]
+    if burst[2] >= BURST_LINES and not burst[3]:
+        burst[3] = True
+        _call_starts.append((uid, node_id, burst[0].isoformat(timespec="seconds")))
 
 
 def add_traffic(links_by_node: dict, now: Optional[datetime] = None):
@@ -199,8 +222,9 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
     """Write what was gathered since the last flush; with `purge` also delete rows past the retention."""
     with _lock:
         traffic, sites, ips, clients = dict(_traffic), dict(_sites), dict(_ips), dict(_clients)
-        calls, call_traffic = dict(_calls), dict(_call_traffic)
+        calls, call_traffic, call_starts = dict(_calls), dict(_call_traffic), list(_call_starts)
         _traffic.clear(), _sites.clear(), _ips.clear(), _clients.clear(), _calls.clear(), _call_traffic.clear()
+        _call_starts.clear()
         now = now or _now()
         old = now - timedelta(minutes=RECENT_KEEP)
         for uid in list(_recent):
@@ -235,6 +259,7 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
                 "DO UPDATE SET conns = conns + excluded.conns, last_seen = excluded.last_seen, "
                 "first_seen = COALESCE(first_seen, excluded.first_seen)",
                 [(sl, u, n, h, po, v[0], v[1], v[2]) for (sl, u, n, h, po), v in calls.items()])
+            conn.executemany("INSERT OR IGNORE INTO call_starts VALUES (?,?,?)", call_starts)
             conn.executemany(
                 "INSERT INTO call_traffic VALUES (?,?,?,?) ON CONFLICT(ts, node_id) "
                 "DO UPDATE SET up = up + excluded.up, down = down + excluded.down",
@@ -247,6 +272,11 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
                 conn.execute("DELETE FROM names WHERE checked < ?", (cutoff.isoformat(timespec="seconds"),))
                 conn.execute("DELETE FROM calls WHERE slot < ?", (_slot(cutoff),))
                 conn.execute("DELETE FROM call_traffic WHERE ts < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM call_starts WHERE ts < ?", (cutoff.isoformat(timespec="seconds"),))
+                old = now - timedelta(minutes=10)
+                with _lock:
+                    for key in [k for k, b in _bursts.items() if b[1] < old]:
+                        del _bursts[key]
     finally:
         conn.close()
 
@@ -255,6 +285,9 @@ def delete_user(user_id: int, path: str = None):
     """Forget a deleted user's activity, so a later user with the same id starts clean."""
     with _lock:
         _recent.pop(user_id, None)
+        for key in [k for k in _bursts if k[0] == user_id]:
+            del _bursts[key]
+        _call_starts[:] = [x for x in _call_starts if x[0] != user_id]
         for store in (_traffic, _sites, _calls):
             for key in [k for k in store if k[1] == user_id]:
                 del store[key]
@@ -264,7 +297,7 @@ def delete_user(user_id: int, path: str = None):
     conn = connect(path)
     try:
         with conn:
-            for table in ("traffic", "sites", "ips", "clients", "calls"):
+            for table in ("traffic", "sites", "ips", "clients", "calls", "call_starts"):
                 conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
     finally:
         conn.close()
@@ -493,7 +526,9 @@ def _meta_call_app(name: str) -> Tuple[str, float]:
 
 CALL_SAMPLE_GAP = 95      # seconds without call traffic that end a call (node stats come every 30 s)
 CALL_MIN_BYTES = 2000     # bytes per sample that count as a call still going
-VIDEO_RATE = 40_000       # bytes per second (up + down) above which a call was probably video
+VIDEO_RATE = 15_000       # bytes/s (up + down) on average above which a call was video (voice: ~0.5-10 KB/s)
+VIDEO_PEAK = 20_000       # or bytes/s in any 30-second sample
+SPLIT_MIN = 60            # seconds between two call setups for them to be two calls
 
 
 def _parse(ts: str) -> datetime:
@@ -521,13 +556,51 @@ def _refine_call(call: dict, samples: Dict[int, list]):
     if not seen:
         return
     call["_end"] = max(last, call["_last_seen"])
-    seconds = max((call["_end"] - start).total_seconds(), 1)
+    _set_kind(call, samples)
+
+
+def _set_kind(call: dict, samples: Dict[int, list]):
+    """Traffic of the calls outbound while this call went on -> bytes, voice or video."""
+    start, end = call["_start"], call["_end"]
+    up = down = 0
+    peak = 0.0
+    for node_id in call["nodes"]:
+        for ts, s_up, s_down in samples.get(node_id, []):
+            # a sample holds the 30 s before it: count it if most of that is inside the call
+            if start < ts <= end + timedelta(seconds=15):
+                up += s_up
+                down += s_down
+                peak = max(peak, (s_up + s_down) / 30)
     call["up"], call["down"] = up, down
-    if seconds >= 20:
-        call["kind"] = "video" if (up + down) / seconds > VIDEO_RATE else "voice"
+    seconds = max((end - start).total_seconds(), 1)
+    if (up or down) and seconds >= 20:
+        video = (up + down) / seconds > VIDEO_RATE or peak > VIDEO_PEAK
+        call["kind"] = "video" if video else "voice"
 
 
-def _merge_calls(rows, samples: Optional[Dict[int, list]] = None) -> list:
+def _split_call(call: dict, starts: list, samples: Dict[int, list]) -> list:
+    """One call per call setup: back-to-back calls (no quiet time between) are told apart by the
+    burst of new flows each new call opens."""
+    points = [call["_start"]]
+    for ts in sorted(starts):
+        if call["_start"] < ts < call["_end"] and (ts - points[-1]).total_seconds() >= SPLIT_MIN:
+            points.append(ts)
+    if len(points) == 1:
+        return [call]
+    parts = []
+    for i, begin in enumerate(points):
+        part = dict(call, nodes=list(call["nodes"]))
+        part["_start"] = begin
+        part["_end"] = points[i + 1] if i + 1 < len(points) else call["_end"]
+        part["conns"] = 0  # not split per part
+        part["kind"], part["up"], part["down"] = "", 0, 0
+        if samples:
+            _set_kind(part, samples)
+        parts.append(part)
+    return parts
+
+
+def _merge_calls(rows, samples: Optional[Dict[int, list]] = None, starts: Optional[list] = None) -> list:
     """rows: (slot, node_id, host, port, conns, name[, first_seen, last_seen]) -> calls per app,
     nearby slots joined. samples: {node_id: [(datetime, up, down)]} of the calls outbound.
     All Meta servers seen in one slot belong to one call; the app is the one with the strongest
@@ -572,6 +645,7 @@ def _merge_calls(rows, samples: Optional[Dict[int, list]] = None) -> list:
             current = {"service": service, "_first": start, "_last": start, "conns": conns, "nodes": {node_id},
                        "_start": first_dt, "_last_seen": last_dt, "exact": bool(first)}
             calls.append(current)
+    done = []
     for c in calls:
         c["nodes"] = sorted(c["nodes"])
         # without traffic samples: until the end of the last 5-minute slot the call was seen in
@@ -583,6 +657,12 @@ def _merge_calls(rows, samples: Optional[Dict[int, list]] = None) -> list:
             if c["_end"] == c["_last_seen"] and not c["up"]:
                 # no traffic seen for it: a short ring or ping; keep at least a minute
                 c["_end"] = max(c["_last_seen"], c["_start"] + timedelta(minutes=1))
+        if c["exact"] and starts:
+            done.extend(_split_call(c, starts, samples or {}))
+        else:
+            done.append(c)
+    calls = done
+    for c in calls:
         c["start"] = c.pop("_start").isoformat(timespec="seconds")
         c["end"] = c.pop("_end").isoformat(timespec="seconds")
         for key in ("_first", "_last", "_last_seen"):
@@ -824,7 +904,9 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
                     "SELECT ts, node_id, up, down FROM call_traffic WHERE ts >= ? ORDER BY ts",
                     (_parse(first_slot).isoformat(timespec="seconds"),)):
                 samples[node_id].append((_parse(ts), up, down))
-        calls = _merge_calls(call_rows, samples)
+        starts = [_parse(ts) for (ts,) in conn.execute(
+            "SELECT ts FROM call_starts WHERE user_id = ? AND ts >= ?", (user_id, s_since))]
+        calls = _merge_calls(call_rows, samples, starts)
     finally:
         conn.close()
     return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,
