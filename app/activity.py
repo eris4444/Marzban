@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS ips (user_id INTEGER, ip TEXT, node_id INTEGER, first
     conns INTEGER, PRIMARY KEY (user_id, ip, node_id));
 CREATE TABLE IF NOT EXISTS clients (user_id INTEGER, user_agent TEXT, ip TEXT, first_seen TEXT, last_seen TEXT,
     count INTEGER, PRIMARY KEY (user_id, user_agent, ip));
+CREATE TABLE IF NOT EXISTS names (ip TEXT PRIMARY KEY, name TEXT, checked TEXT);
 CREATE INDEX IF NOT EXISTS sites_user ON sites (user_id, hour);
 CREATE INDEX IF NOT EXISTS traffic_user ON traffic (user_id, hour);
 """
@@ -178,6 +179,7 @@ def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False)
                 conn.execute("DELETE FROM sites WHERE hour < ?", (_hour(cutoff),))
                 conn.execute("DELETE FROM ips WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
                 conn.execute("DELETE FROM clients WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM names WHERE checked < ?", (cutoff.isoformat(timespec="seconds"),))
     finally:
         conn.close()
 
@@ -245,8 +247,34 @@ _DOMAIN_OWNERS = [
 ]
 
 
-def host_owner(host: str) -> str:
-    """The service a site or address belongs to, for the ranges and names above ('' if unknown)."""
+# reverse DNS names of addresses tell Meta's services apart (instagram-p3-shv-01-fra3.fbcdn.net ...)
+_NAME_OWNERS = [
+    (("instagram", "edge-ig-", "-ig-"), "Instagram"),
+    (("whatsapp",), "WhatsApp"),
+    (("edge-mqtt", "edge-chat", "messenger"), "Messenger / Facebook"),
+    (("edge-star", "star-mini", "edge-dgw", "facebook.com"), "Facebook"),
+    (("fbcdn.net",), "Meta (Instagram / WhatsApp / Facebook)"),
+    (("1e100.net",), "Google / YouTube"),
+    (("telegram",), "Telegram"),
+    (("amazonaws.com",), "Amazon AWS"),
+    (("googleusercontent.com",), "Google Cloud"),
+]
+
+
+def name_owner(name: str) -> str:
+    low = (name or "").lower()
+    for needles, owner in _NAME_OWNERS:
+        if any(n in low for n in needles):
+            return owner
+    return ""
+
+
+def host_owner(host: str, name: str = "") -> str:
+    """The service a site or address belongs to: from the address's reverse DNS name when it tells,
+    else from the ranges and domains above ('' if unknown)."""
+    by_name = name_owner(name)
+    if by_name:
+        return by_name
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -258,6 +286,46 @@ def host_owner(host: str) -> str:
         if ip.version == net.version and ip in net:
             return name
     return ""
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _reverse(ip: str) -> str:
+    import socket
+    try:
+        return socket.gethostbyaddr(ip)[0].lower()
+    except Exception:
+        return ""
+
+
+def resolve_names(path: str = None, limit: int = 120):
+    """Look up the reverse DNS name of addresses seen in the last hours (once per address and
+    retention period), in the background, so the API stays fast."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    conn = connect(path)
+    try:
+        since = _hour(_now() - timedelta(hours=6))
+        todo = [h for (h,) in conn.execute(
+            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) LIMIT ?",
+            (since, limit * 4)) if _is_ip(h)][:limit]
+        if not todo:
+            return
+        pool = ThreadPoolExecutor(max_workers=8)
+        futures = {pool.submit(_reverse, ip): ip for ip in todo}
+        done, _ = wait(futures, timeout=40)
+        pool.shutdown(wait=False, cancel_futures=True)
+        stamp = _now().isoformat(timespec="seconds")
+        rows = [(futures[f], f.result(), stamp) for f in done]
+        with conn:
+            conn.executemany("INSERT OR REPLACE INTO names VALUES (?,?,?)", rows)
+    finally:
+        conn.close()
 
 
 # --- user agent -> app and operating system --------------------------------------------------
@@ -382,11 +450,12 @@ def user_activity(user_id: int, since: datetime, until: datetime, created_at: Op
                 "SELECT hour, node_id, up, down FROM traffic WHERE user_id = ? AND hour BETWEEN ? AND ? "
                 "ORDER BY hour", (user_id, h_since, h_until))]
         sites = [
-            {"host": h, "owner": host_owner(h), "conns": c, "first_hour": f, "last_hour": la,
+            {"host": h, "name": n or "", "owner": host_owner(h, n), "conns": c, "first_hour": f, "last_hour": la,
              "nodes": sorted({int(x) for x in ns.split(",")})}
-            for h, c, f, la, ns in conn.execute(
-                "SELECT host, SUM(conns), MIN(hour), MAX(hour), GROUP_CONCAT(DISTINCT node_id) FROM sites "
-                "WHERE user_id = ? AND hour BETWEEN ? AND ? GROUP BY host ORDER BY SUM(conns) DESC LIMIT 500",
+            for h, c, f, la, ns, n in conn.execute(
+                "SELECT s.host, SUM(s.conns), MIN(s.hour), MAX(s.hour), GROUP_CONCAT(DISTINCT s.node_id), "
+                "(SELECT name FROM names WHERE ip = s.host) FROM sites s "
+                "WHERE s.user_id = ? AND s.hour BETWEEN ? AND ? GROUP BY s.host ORDER BY SUM(s.conns) DESC LIMIT 500",
                 (user_id, h_since, h_until))]
         ips = [
             {"ip": i, "node_id": n, "first_seen": f, "last_seen": la, "conns": c}

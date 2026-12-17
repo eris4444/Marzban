@@ -172,3 +172,32 @@ def test_last_sub_update_from_the_panel_is_listed(db):
     data = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW,
                                   last_user_agent="V2Box 10.2.1/iOS 26.0", last_sub_update=NOW - timedelta(hours=2))
     assert [(c["app"], c["ip"]) for c in data["clients"]] == [("V2Box", "5.6.7.8")]
+
+
+@pytest.mark.parametrize("name, owner", [
+    ("instagram-p3-shv-01-fra3.fbcdn.net", "Instagram"),
+    ("edge-ig-dgw-shv-01-lhr6.facebook.com", "Instagram"),
+    ("whatsapp-chatd-edge-shv-01-lhr6.facebook.com", "WhatsApp"),
+    ("whatsapp-cdn-shv-01-fra3.fbcdn.net", "WhatsApp"),
+    ("edge-star-shv-01-fra3.facebook.com", "Facebook"),
+    ("edge-mqtt-shv-01-lhr6.facebook.com", "Messenger / Facebook"),
+    ("xx-fbcdn-shv-01-fra3.fbcdn.net", "Meta (Instagram / WhatsApp / Facebook)"),
+    ("fra16s48-in-f14.1e100.net", "Google / YouTube"),
+])
+def test_reverse_names_tell_services_apart(name, owner):
+    assert activity.host_owner("157.240.0.1" if "fb" in name or "facebook" in name else "142.250.1.1", name) == owner
+
+
+def test_names_are_resolved_and_listed(db, monkeypatch):
+    monkeypatch.setattr(activity, "_now", lambda: NOW)
+    monkeypatch.setattr(activity, "_reverse", lambda ip: {"157.240.0.1": "instagram-p3-shv-01-fra3.fbcdn.net"}.get(ip, ""))
+    activity.add_access_lines(1, "from 5.6.7.8:1 accepted tcp:157.240.0.1:443 [A >> B] email: 13.s\n"
+                                 "from 5.6.7.8:1 accepted tcp:157.240.0.2:443 [A >> B] email: 13.s\n"
+                                 "from 5.6.7.8:1 accepted tcp:example.com:443 [A >> B] email: 13.s", now=NOW)
+    activity.flush(db, now=NOW)
+    activity.resolve_names(db)
+    data = activity.user_activity(13, NOW - timedelta(hours=24), NOW, path=db, now=NOW)
+    got = {s["host"]: (s["name"], s["owner"]) for s in data["sites"]}
+    assert got["157.240.0.1"] == ("instagram-p3-shv-01-fra3.fbcdn.net", "Instagram")
+    assert got["157.240.0.2"] == ("", "Meta (Instagram / WhatsApp / Facebook)")
+    assert got["example.com"] == ("", "")

@@ -47,6 +47,7 @@ export const ActivityIcon = chakra(GlobeAltIcon, {
 type TrafficRow = { hour: string; node_id: number; up: number; down: number };
 type SiteRow = {
   host: string;
+  name: string;
   owner: string;
   conns: number;
   first_hour: string;
@@ -175,7 +176,9 @@ export const ActivityModal: FC = () => {
   const query = search.trim().toLowerCase();
   const sites = (data?.sites || []).filter(
     (row) =>
-      row.host.includes(query) || (row.owner || "").toLowerCase().includes(query)
+      row.host.includes(query) ||
+      (row.name || "").includes(query) ||
+      (row.owner || "").toLowerCase().includes(query)
   );
   // connections per service, for the summary above the list
   const services = useMemo(() => {
@@ -339,6 +342,11 @@ export const ActivityModal: FC = () => {
                             <Tr key={row.host}>
                               <Cell ltr>
                                 {row.host}
+                                {row.name && row.name !== row.host && (
+                                  <Text as="span" ms={2} color="gray.500">
+                                    {row.name}
+                                  </Text>
+                                )}
                                 {row.owner && (
                                   <Text as="span" ms={2} color="primary.400" fontWeight="medium">
                                     {row.owner}
