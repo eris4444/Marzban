@@ -9,7 +9,7 @@ from sqlalchemy import and_, bindparam, insert, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
-from app import scheduler, xray
+from app import activity, scheduler, xray
 from app.db import GetDB
 from app.db.models import Admin, NodeUsage, NodeUserUsage, System, User
 from config import (
@@ -108,11 +108,15 @@ def record_node_stats(params: dict, node_id: Union[int, None]):
         safe_execute(db, stmt, params)
 
 
-def get_users_stats(api: XRayAPI):
+def get_users_stats(api: XRayAPI, links: dict = None):
+    """Usage per user id; with `links` ({uid: [up, down]}) upload and download are kept apart too."""
     try:
         params = defaultdict(int)
         for stat in filter(attrgetter('value'), api.get_users_stats(reset=True, timeout=30)):
-            params[stat.name.split('.', 1)[0]] += stat.value
+            uid = stat.name.split('.', 1)[0]
+            params[uid] += stat.value
+            if links is not None:
+                links[uid][0 if stat.link == 'uplink' else 1] += stat.value
         params = list({"uid": uid, "value": value} for uid, value in params.items())
         return params
     except xray_exc.XrayError:
@@ -137,9 +141,13 @@ def record_user_usages():
             api_instances[node_id] = node.api
             usage_coefficient[node_id] = node.usage_coefficient  # fetch the usage coefficient
 
+    links = {node_id: defaultdict(lambda: [0, 0]) for node_id in api_instances} if activity.ENABLED else {}
     with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {node_id: executor.submit(get_users_stats, api) for node_id, api in api_instances.items()}
+        futures = {node_id: executor.submit(get_users_stats, api, links.get(node_id))
+                   for node_id, api in api_instances.items()}
     api_params = {node_id: future.result() for node_id, future in futures.items()}
+    if links:
+        activity.add_traffic(links)
 
     users_usage = defaultdict(int)
     for node_id, params in api_params.items():

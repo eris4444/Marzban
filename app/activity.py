@@ -1,0 +1,345 @@
+"""User activity log (USER_ACTIVITY_LOG): per user, hourly upload/download, the sites and
+addresses connected to, the IPs connected from, and the apps that fetched the subscription.
+
+Everything lives in its own SQLite file (USER_ACTIVITY_DB), so the panel's database never
+changes; new counts are written every minute and rows older than USER_ACTIVITY_DAYS are deleted
+every hour (the API never shows rows past the retention either). Sites and IPs come from the
+access log lines Xray already prints (main core and nodes, the same stream as the dashboard's
+log viewer); nothing is written to disk but the hourly counts.
+"""
+import logging
+import re
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta
+from typing import Dict, Optional, Tuple
+
+from config import USER_ACTIVITY_DAYS, USER_ACTIVITY_DB, USER_ACTIVITY_LOG
+
+logger = logging.getLogger("uvicorn.error")
+
+ENABLED = USER_ACTIVITY_LOG
+MAIN_CORE = 0  # node_id used for the panel's own core
+
+_lock = threading.Lock()
+_traffic: Dict[Tuple[str, int, int], list] = defaultdict(lambda: [0, 0])       # (hour, uid, node) -> [up, down]
+_sites: Dict[Tuple[str, int, int, str], int] = defaultdict(int)               # (hour, uid, node, host) -> connections
+_ips: Dict[Tuple[int, str, int], list] = {}                                   # (uid, ip, node) -> [first, last, connections]
+_clients: Dict[Tuple[int, str, str], list] = {}                               # (uid, ua, ip) -> [first, last, count]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS traffic (hour TEXT, user_id INTEGER, node_id INTEGER, up INTEGER, down INTEGER,
+    PRIMARY KEY (hour, user_id, node_id));
+CREATE TABLE IF NOT EXISTS sites (hour TEXT, user_id INTEGER, node_id INTEGER, host TEXT, conns INTEGER,
+    PRIMARY KEY (hour, user_id, node_id, host));
+CREATE TABLE IF NOT EXISTS ips (user_id INTEGER, ip TEXT, node_id INTEGER, first_seen TEXT, last_seen TEXT,
+    conns INTEGER, PRIMARY KEY (user_id, ip, node_id));
+CREATE TABLE IF NOT EXISTS clients (user_id INTEGER, user_agent TEXT, ip TEXT, first_seen TEXT, last_seen TEXT,
+    count INTEGER, PRIMARY KEY (user_id, user_agent, ip));
+CREATE INDEX IF NOT EXISTS sites_user ON sites (user_id, hour);
+CREATE INDEX IF NOT EXISTS traffic_user ON traffic (user_id, hour);
+"""
+
+# 2026/12/17 13:00:01.123456 from 1.2.3.4:5555 accepted tcp:www.google.com:443 [VLESS_WS_443 >> DIRECT] email: 13.bob
+ACCESS_RE = re.compile(
+    r"\bfrom (?:(?:tcp|udp):)?(?P<src>\S+) accepted "
+    r"(?:(?:tcp|udp):)?(?P<dst>\S+) \[[^\]]*\] email: (?P<uid>\d+)\."
+)
+
+
+def _now() -> datetime:
+    return datetime.utcnow()
+
+
+def _hour(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:00")
+
+
+def _split_host_port(value: str) -> Tuple[str, str]:
+    """'1.2.3.4:55' / '[2001:db8::1]:443' / 'example.com:443' -> (host, port)."""
+    if value.startswith("["):
+        host, _, rest = value[1:].partition("]")
+        return host, rest.lstrip(":")
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        return value, ""
+    if ":" in host:  # bare IPv6 without brackets
+        return value, ""
+    return host, port
+
+
+def parse_access_line(line: str) -> Optional[dict]:
+    m = ACCESS_RE.search(line)
+    if not m:
+        return None
+    src, _ = _split_host_port(m.group("src"))
+    dst, port = _split_host_port(m.group("dst"))
+    return {"uid": int(m.group("uid")), "ip": src, "host": dst.lower().rstrip("."), "port": port}
+
+
+def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
+    """Feed raw log text (one or many lines) from one core."""
+    now = now or _now()
+    hour, stamp = _hour(now), now.isoformat(timespec="seconds")
+    with _lock:
+        for line in text.splitlines():
+            if " accepted " not in line:
+                continue
+            item = parse_access_line(line)
+            if not item:
+                continue
+            uid = item["uid"]
+            if item["host"]:
+                _sites[(hour, uid, node_id, item["host"])] += 1
+            if item["ip"]:
+                key = (uid, item["ip"], node_id)
+                rec = _ips.get(key)
+                if rec:
+                    rec[1] = stamp
+                    rec[2] += 1
+                else:
+                    _ips[key] = [stamp, stamp, 1]
+
+
+def add_traffic(links_by_node: dict, now: Optional[datetime] = None):
+    """links_by_node: {node_id or None: {uid: [up, down]}} (real bytes, no coefficient)."""
+    hour = _hour(now or _now())
+    with _lock:
+        for node_id, links in links_by_node.items():
+            for uid, (up, down) in links.items():
+                if up or down:
+                    rec = _traffic[(hour, int(uid), node_id or MAIN_CORE)]
+                    rec[0] += up
+                    rec[1] += down
+
+
+def client_ip(request) -> str:
+    headers = request.headers
+    for name in ("cf-connecting-ip", "ar-real-ip", "x-real-ip"):
+        if headers.get(name):
+            return headers[name].strip()
+    if headers.get("x-forwarded-for"):
+        return headers["x-forwarded-for"].split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
+def add_sub_fetch(user_id: int, user_agent: str, ip: str, now: Optional[datetime] = None):
+    if not ENABLED:
+        return
+    stamp = (now or _now()).isoformat(timespec="seconds")
+    key = (int(user_id), (user_agent or "")[:300], ip or "")
+    with _lock:
+        rec = _clients.get(key)
+        if rec:
+            rec[1] = stamp
+            rec[2] += 1
+        else:
+            _clients[key] = [stamp, stamp, 1]
+
+
+def connect(path: str = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(path or USER_ACTIVITY_DB, timeout=15, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False):
+    """Write what was gathered since the last flush; with `purge` also delete rows past the retention."""
+    with _lock:
+        traffic, sites, ips, clients = dict(_traffic), dict(_sites), dict(_ips), dict(_clients)
+        _traffic.clear(), _sites.clear(), _ips.clear(), _clients.clear()
+    now = now or _now()
+    cutoff = now - timedelta(days=USER_ACTIVITY_DAYS)
+    conn = connect(path)
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO traffic VALUES (?,?,?,?,?) ON CONFLICT(hour, user_id, node_id) "
+                "DO UPDATE SET up = up + excluded.up, down = down + excluded.down",
+                [(h, u, n, v[0], v[1]) for (h, u, n), v in traffic.items()])
+            conn.executemany(
+                "INSERT INTO sites VALUES (?,?,?,?,?) ON CONFLICT(hour, user_id, node_id, host) "
+                "DO UPDATE SET conns = conns + excluded.conns",
+                [(h, u, n, s, c) for (h, u, n, s), c in sites.items()])
+            conn.executemany(
+                "INSERT INTO ips VALUES (?,?,?,?,?,?) ON CONFLICT(user_id, ip, node_id) "
+                "DO UPDATE SET last_seen = excluded.last_seen, conns = conns + excluded.conns",
+                [(u, i, n, v[0], v[1], v[2]) for (u, i, n), v in ips.items()])
+            conn.executemany(
+                "INSERT INTO clients VALUES (?,?,?,?,?,?) ON CONFLICT(user_id, user_agent, ip) "
+                "DO UPDATE SET last_seen = excluded.last_seen, count = count + excluded.count",
+                [(u, a, i, v[0], v[1], v[2]) for (u, a, i), v in clients.items()])
+            if purge:
+                conn.execute("DELETE FROM traffic WHERE hour < ?", (_hour(cutoff),))
+                conn.execute("DELETE FROM sites WHERE hour < ?", (_hour(cutoff),))
+                conn.execute("DELETE FROM ips WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM clients WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
+    finally:
+        conn.close()
+
+
+def delete_user(user_id: int, path: str = None):
+    """Forget a deleted user's activity, so a later user with the same id starts clean."""
+    with _lock:
+        for store in (_traffic, _sites):
+            for key in [k for k in store if k[1] == user_id]:
+                del store[key]
+        for store in (_ips, _clients):
+            for key in [k for k in store if k[0] == user_id]:
+                del store[key]
+    conn = connect(path)
+    try:
+        with conn:
+            for table in ("traffic", "sites", "ips", "clients"):
+                conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+# --- user agent -> app and operating system --------------------------------------------------
+
+_APPS = [
+    (r"^v2rayNG", "v2rayNG", "Android"),
+    (r"^v2rayN/", "v2rayN", "Desktop"),
+    (r"^V2Box", "V2Box", None),
+    (r"^Happ", "Happ", None),
+    (r"^[Ss]treisand", "Streisand", "iOS"),
+    (r"^Shadowrocket", "Shadowrocket", "iOS"),
+    (r"^[Hh]iddify", "Hiddify", None),
+    (r"^SFA", "sing-box", "Android"),
+    (r"^SFI", "sing-box", "iOS"),
+    (r"^SFM", "sing-box", "macOS"),
+    (r"^SFT", "sing-box", "tvOS"),
+    (r"^sing-box", "sing-box", None),
+    (r"^[Kk]aring", "Karing", None),
+    (r"^NekoBox", "NekoBox", "Android"),
+    (r"^[Nn]eko[Rr]ay", "NekoRay", "Desktop"),
+    (r"^FlClash", "FlClash", None),
+    (r"^[Cc]lash[-_ ]?[Mm]eta[-_ ]?for[-_ ]?[Aa]ndroid|^ClashForAndroid", "Clash", "Android"),
+    (r"^[Cc]lash[-_ ]?[Vv]erge|^[Cc]lash[-_ ]?for[-_ ]?[Ww]indows|^[Cc]lash[Xx]", "Clash", "Desktop"),
+    (r"^[Cc]lash|^[Mm]ihomo|^[Ss]tash", "Clash", None),
+    (r"^v2ray[Tt]un", "v2rayTun", None),
+    (r"^[Nn]apsternet|^NPV", "NapsternetV", None),
+    (r"^[Oo]utline", "Outline", None),
+    (r"^(facebookexternalhit|TelegramBot|WhatsApp|Twitterbot|Slackbot)", "Link preview", "Bot"),
+    (r"^Mozilla/", "Browser", None),
+]
+_OS = [
+    (r"android", "Android"),
+    (r"iphone|ipad|ios", "iOS"),
+    (r"windows|win64|win32", "Windows"),
+    (r"mac ?os|macintosh|darwin", "macOS"),
+    (r"linux", "Linux"),
+]
+
+
+def parse_client(user_agent: str) -> Tuple[str, str]:
+    ua = (user_agent or "").strip()
+    if not ua:
+        return "", ""
+    app, os_name = ua.split("/")[0].split(" ")[0][:40], None
+    for pattern, name, fixed_os in _APPS:
+        if re.match(pattern, ua):
+            app, os_name = name, fixed_os
+            break
+    if not os_name:
+        low = ua.lower()
+        for pattern, name in _OS:
+            if re.search(pattern, low):
+                os_name = name
+                break
+    return app, os_name or ""
+
+
+# --- reading the cores' logs ------------------------------------------------------------------
+
+_readers: Dict[int, Tuple[object, threading.Thread]] = {}
+
+
+def _source_alive(node_id: int, source) -> bool:
+    from app import xray
+    if node_id == MAIN_CORE:
+        return xray.core is source and xray.core.started
+    node = xray.nodes.get(node_id)
+    return node is source and node.connected
+
+
+def _read(node_id: int, source):
+    try:
+        with source.get_logs() as buf:
+            while _source_alive(node_id, source):
+                chunk = []
+                while buf:
+                    chunk.append(buf.popleft())
+                if chunk:
+                    add_access_lines(node_id, "\n".join(chunk))
+                time.sleep(0.5)
+    except Exception as exc:  # node gone or log stream broken; ensure_readers starts a new one
+        logger.debug(f"activity log reader for node {node_id} stopped: {exc}")
+
+
+def ensure_readers():
+    """Keep one log reader per running core (main core + connected nodes)."""
+    from app import xray
+    sources = {}
+    if xray.core.started:
+        sources[MAIN_CORE] = xray.core
+    for node_id, node in list(xray.nodes.items()):
+        if node.connected:
+            sources[node_id] = node
+    for node_id, source in sources.items():
+        current = _readers.get(node_id)
+        if current and current[0] is source and current[1].is_alive():
+            continue
+        thread = threading.Thread(target=_read, args=(node_id, source), daemon=True,
+                                  name=f"activity-log-{node_id}")
+        _readers[node_id] = (source, thread)
+        thread.start()
+
+
+# --- queries for the API ----------------------------------------------------------------------
+
+def user_activity(user_id: int, since: datetime, until: datetime, created_at: Optional[datetime] = None,
+                  path: str = None, now: Optional[datetime] = None) -> dict:
+    flush(path)
+    oldest = (now or _now()) - timedelta(days=USER_ACTIVITY_DAYS)
+    if since < oldest:
+        since = oldest
+    if created_at and since < created_at:
+        since = created_at
+    h_since, h_until = _hour(since), _hour(until)
+    s_since, s_until = since.isoformat(timespec="seconds"), until.isoformat(timespec="seconds")
+    conn = connect(path)
+    try:
+        traffic = [
+            {"hour": h, "node_id": n, "up": u, "down": d}
+            for h, n, u, d in conn.execute(
+                "SELECT hour, node_id, up, down FROM traffic WHERE user_id = ? AND hour BETWEEN ? AND ? "
+                "ORDER BY hour", (user_id, h_since, h_until))]
+        sites = [
+            {"host": h, "conns": c, "first_hour": f, "last_hour": la, "nodes": sorted({int(x) for x in ns.split(",")})}
+            for h, c, f, la, ns in conn.execute(
+                "SELECT host, SUM(conns), MIN(hour), MAX(hour), GROUP_CONCAT(DISTINCT node_id) FROM sites "
+                "WHERE user_id = ? AND hour BETWEEN ? AND ? GROUP BY host ORDER BY SUM(conns) DESC LIMIT 500",
+                (user_id, h_since, h_until))]
+        ips = [
+            {"ip": i, "node_id": n, "first_seen": f, "last_seen": la, "conns": c}
+            for i, n, f, la, c in conn.execute(
+                "SELECT ip, node_id, first_seen, last_seen, conns FROM ips WHERE user_id = ? "
+                "AND last_seen >= ? AND first_seen <= ? ORDER BY last_seen DESC LIMIT 300",
+                (user_id, s_since, s_until))]
+        clients = []
+        for a, i, f, la, c in conn.execute(
+                "SELECT user_agent, ip, first_seen, last_seen, count FROM clients WHERE user_id = ? "
+                "AND last_seen >= ? AND first_seen <= ? ORDER BY last_seen DESC LIMIT 200",
+                (user_id, s_since, s_until)):
+            app, os_name = parse_client(a)
+            clients.append({"user_agent": a, "app": app, "os": os_name, "ip": i,
+                            "first_seen": f, "last_seen": la, "count": c})
+    finally:
+        conn.close()
+    return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,
+            "traffic": traffic, "sites": sites, "ips": ips, "clients": clients}

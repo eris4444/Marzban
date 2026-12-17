@@ -137,6 +137,12 @@ DISABLE_RECORDING_NODE_USAGE = config("DISABLE_RECORDING_NODE_USAGE", cast=bool,
 # like users' usage does, so it equals what users are charged (default: the real traffic)
 SYSTEM_USAGE_WITH_COEFFICIENT = config("SYSTEM_USAGE_WITH_COEFFICIENT", cast=bool, default=False)
 
+# user activity log: per user hourly upload/download, sites and addresses visited, IPs connected from
+# and the apps that fetched the subscription, kept in its own SQLite file for USER_ACTIVITY_DAYS days
+USER_ACTIVITY_LOG = config("USER_ACTIVITY_LOG", cast=bool, default=False)
+USER_ACTIVITY_DB = config("USER_ACTIVITY_DB", default="/var/lib/marzban/activity.sqlite3")
+USER_ACTIVITY_DAYS = config("USER_ACTIVITY_DAYS", cast=int, default=4)
+
 # headers: profile-update-interval, support-url, profile-title
 SUB_UPDATE_INTERVAL = config("SUB_UPDATE_INTERVAL", default="12")
 SUB_SUPPORT_URL = config("SUB_SUPPORT_URL", default="https://t.me/")

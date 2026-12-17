@@ -3,9 +3,10 @@ from app.models.admin import AdminInDB, AdminValidationResult, Admin
 from app.models.user import UserResponse, UserStatus
 from app.db import Session, crud, get_db
 from config import SUDOERS
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from datetime import datetime, timezone, timedelta
 from app.utils.jwt import get_subscription_payload
+from app import activity
 
 
 def validate_admin(db: Session, username: str, password: str) -> Optional[AdminValidationResult]:
@@ -66,6 +67,7 @@ def get_user_template(template_id: int, db: Session = Depends(get_db)):
 
 def get_validated_sub(
         token: str,
+        request: Request,
         db: Session = Depends(get_db)
 ) -> UserResponse:
     sub = get_subscription_payload(token)
@@ -78,6 +80,9 @@ def get_validated_sub(
 
     if dbuser.sub_revoked_at and dbuser.sub_revoked_at > sub['created_at']:
         raise HTTPException(status_code=404, detail="Not Found")
+
+    if activity.ENABLED and not request.url.path.rstrip("/").endswith(("/info", "/usage")):
+        activity.add_sub_fetch(dbuser.id, request.headers.get("user-agent", ""), activity.client_ip(request))
 
     return dbuser
 

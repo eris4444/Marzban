@@ -30,6 +30,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ClipboardIcon,
+  GlobeAltIcon,
   LinkIcon,
   PencilIcon,
   QrCodeIcon,
@@ -68,6 +69,7 @@ const AccordionArrowIcon = chakra(ChevronDownIcon, iconProps);
 const CopiedIcon = chakra(CheckIcon, iconProps);
 const SubscriptionLinkIcon = chakra(LinkIcon, iconProps);
 const QRIcon = chakra(QrCodeIcon, iconProps);
+const ActivityIcon = chakra(GlobeAltIcon, iconProps);
 const EditIcon = chakra(PencilIcon, iconProps);
 const SortIcon = chakra(ChevronDownIcon, {
   baseStyle: {
@@ -753,6 +755,27 @@ const ActionButtons: FC<ActionButtonsProps> = ({ user }) => {
           }}
         >
           <QRIcon />
+        </IconButton>
+      </Tooltip>
+      <Tooltip label={t("activity.title")} placement="top">
+        <IconButton
+          p="0 !important"
+          aria-label="user activity"
+          bg="transparent"
+          _dark={{
+            _hover: {
+              bg: "gray.700",
+            },
+          }}
+          size={{
+            base: "sm",
+            md: "md",
+          }}
+          onClick={() => {
+            useDashboard.setState({ activityUser: user });
+          }}
+        >
+          <ActivityIcon />
         </IconButton>
       </Tooltip>
     </HStack>

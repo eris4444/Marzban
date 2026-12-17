@@ -4,7 +4,7 @@ from typing import List, Optional, Union
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 
-from app import logger, xray
+from app import activity, logger, xray
 from app.db import Session, crud, get_db
 from app.dependencies import get_expired_users_list, get_validated_user, validate_dates
 from app.models.admin import Admin
@@ -147,6 +147,8 @@ def remove_user(
     """Remove a user"""
     crud.remove_user(db, dbuser)
     bg.add_task(xray.operations.remove_user, dbuser=dbuser)
+    if activity.ENABLED:
+        bg.add_task(activity.delete_user, dbuser.id)
 
     bg.add_task(
         report.user_deleted, username=dbuser.username, user_admin=Admin.model_validate(dbuser.admin), by=admin
@@ -266,6 +268,31 @@ def get_user_usage(
     usages = crud.get_user_usages(db, dbuser, start, end)
 
     return {"usages": usages, "username": dbuser.username}
+
+
+@router.get("/user/{username}/activity", responses={403: responses._403, 404: responses._404})
+def get_user_activity(
+    dbuser: UserResponse = Depends(get_validated_user),
+    start: str = "",
+    end: str = "",
+    db: Session = Depends(get_db),
+):
+    """User activity (USER_ACTIVITY_LOG): hourly upload/download (real bytes, no node coefficient),
+    sites and addresses connected to, IPs connected from and apps that fetched the subscription.
+    Default range: the last 24 hours."""
+    nodes = {0: "Master"}
+    nodes.update({node.id: node.name for node in crud.get_nodes(db)})
+    if not activity.ENABLED:
+        return {"enabled": False, "days": 0, "nodes": nodes, "traffic": [], "sites": [], "ips": [], "clients": []}
+    start, end = validate_dates(start or (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(), end)
+    data = activity.user_activity(
+        dbuser.id,
+        start.astimezone(timezone.utc).replace(tzinfo=None),
+        end.astimezone(timezone.utc).replace(tzinfo=None),
+        created_at=dbuser.created_at,
+    )
+    data["nodes"] = nodes
+    return data
 
 
 @router.post("/user/{username}/active-next", response_model=UserResponse, responses={403: responses._403, 404: responses._404})

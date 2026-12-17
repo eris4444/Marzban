@@ -158,6 +158,7 @@ XRAY_JSON=/var/lib/marzban/xray_config.json
 SUDO_USERNAME=admin
 SUDO_PASSWORD=admin
 UVICORN_PORT=8000
+USER_ACTIVITY_LOG=True
 EOF
 
 USER_JSON='{"username":"%s","proxies":{"vmess":{},"vless":{},"trojan":{},"shadowsocks":{}},"inbounds":{},"status":"active"}'
@@ -390,6 +391,60 @@ if [ -n "${GUI_CONFIG_SCRIPT:-}" ]; then
 else
   echo "  (skipped: GUI_CONFIG_SCRIPT not set)"
 fi
+
+echo "== [$DB] 3c. user activity (USER_ACTIVITY_LOG)"
+api GET /user/alice >/dev/null
+ALICE_UUID=$(jq -r .proxies.vless.id "$WORK/resp")
+ALICE_SUB=$(jq -r .subscription_url "$WORK/resp")
+code=$(curl -s -o /dev/null -w '%{http_code}' -A "v2rayNG/1.10.8" -H "CF-Connecting-IP: 203.0.113.9" \
+  "http://127.0.0.1:8000$ALICE_SUB")
+check "alice fetches her subscription with v2rayNG" [ "$code" = 200 ]
+# a VLESS client on the nodes' network opens a connection to a made-up site through a node
+activity_client() {
+  local ip=$1 site=$2
+  cat >"$WORK/client-$site.json" <<JSON
+{"log": {"loglevel": "warning"},
+ "inbounds": [{"listen": "127.0.0.1", "port": 18080, "protocol": "dokodemo-door",
+               "settings": {"address": "$site", "port": 80, "network": "tcp"}}],
+ "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "$ip", "port": 20002,
+               "users": [{"id": "$ALICE_UUID", "encryption": "none"}]}]}}]}
+JSON
+  docker run --rm --network e2e-net -v "$WORK/client-$site.json:/client.json:ro" --entrypoint bash "$NODE_IMAGE" -c '
+    xray=$(command -v xray || echo /usr/local/bin/xray)
+    "$xray" run -c /client.json >/tmp/client.log 2>&1 &
+    sleep 3
+    python3 -c "
+import socket, time
+s = socket.create_connection((\"127.0.0.1\", 18080), timeout=5)
+s.sendall(b\"GET / HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n\" + b\"x\" * 2000)
+time.sleep(2)
+s.close()"
+    sleep 1; cat /tmp/client.log' >"$WORK/client-$site.log" 2>&1
+}
+activity_client "$IP_A" e2e-activity-rest.example.com
+activity_client "$IP_E" e2e-activity-rpyc.example.com
+cat "$WORK/client-e2e-activity-rest.example.com.log"
+has_site() { jq -e --arg h "$1" 'any(.sites[]; .host == $h)' "$WORK/resp" >/dev/null; }
+for _ in $(seq 45); do
+  api GET /user/alice/activity >/dev/null
+  has_site e2e-activity-rest.example.com && has_site e2e-activity-rpyc.example.com &&
+    jq -e '([.traffic[] | .up + .down] | add // 0) > 0' "$WORK/resp" >/dev/null && break
+  sleep 2
+done
+jq -c . "$WORK/resp"
+check "activity is on" [ "$(body .enabled)" = true ]
+check "site seen through a REST node's log" has_site e2e-activity-rest.example.com
+check "site seen through an rpyc node's log" has_site e2e-activity-rpyc.example.com
+check "sites are listed per node" jq -e --argjson a "$NODE_A" \
+  'any(.sites[]; .host == "e2e-activity-rest.example.com" and .nodes == [$a])' "$WORK/resp"
+check "the IP alice connected from is recorded" jq -e '(.ips | length) > 0' "$WORK/resp"
+check "upload and download are recorded apart" jq -e '([.traffic[] | .up] | add // 0) > 0' "$WORK/resp"
+check "subscription app, device and IP are recorded" \
+  jq -e 'any(.clients[]; .app == "v2rayNG" and .os == "Android" and .ip == "203.0.113.9")' "$WORK/resp"
+check "node names come with the answer" jq -e --arg a "$NODE_A" '.nodes[$a] == "node-a"' "$WORK/resp"
+check "activity lives in its own file, not the panel database" test -s "$WORK/data/activity.sqlite3"
+code=$(api GET /user/nobody/activity)
+check "activity of an unknown user is 404" [ "$code" = 404 ]
 
 echo "== [$DB] 4. a node on the panel server itself (local-node.sh)"
 LOCAL=$WORK/local-node
