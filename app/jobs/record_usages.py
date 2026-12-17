@@ -221,7 +221,8 @@ def record_node_usages():
 
     calls = {node_id: [0, 0] for node_id in api_instances} if activity.ENABLED else {}
     with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {node_id: executor.submit(get_outbounds_stats, api, calls.get(node_id))
+        futures = {node_id: (executor.submit(get_outbounds_stats, api, calls[node_id]) if calls
+                             else executor.submit(get_outbounds_stats, api))
                    for node_id, api in api_instances.items()}
     api_params = {node_id: future.result() for node_id, future in futures.items()}
     for node_id, (up, down) in calls.items():
