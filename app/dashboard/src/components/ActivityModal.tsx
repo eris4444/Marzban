@@ -243,7 +243,12 @@ export const ActivityModal: FC = () => {
             </Icon>
             <Text fontWeight="semibold" fontSize={{ base: "md", md: "lg" }} wordBreak="break-all">
               {t("activity.title")}
-              {user ? `: ${user.username}` : ""}
+              {user && (
+                <>
+                  {": "}
+                  <Ltr>{user.username}</Ltr>
+                </>
+              )}
             </Text>
           </HStack>
         </ModalHeader>
@@ -292,7 +297,8 @@ export const ActivityModal: FC = () => {
               </HStack>
               {activeCalls.map((c) => (
                 <Text key={c.start + c.service} fontSize="sm" color="red.500" fontWeight="semibold" mb={1}>
-                  📞 {t("activity.inCall", { app: c.service })}
+                  📞 {t("activity.inCall")}{" "}
+                  <Ltr>{c.service === "Other app" ? t("activity.otherApp") : c.service}</Ltr>
                 </Text>
               ))}
               {data.now.length > 0 && (

@@ -4,7 +4,7 @@
   "activity.range.3": "Last 3 hours",
   "activity.nowUsing": "Using now (last {{minutes}} minutes)",
   "activity.nowIdle": "Nothing in the last {{minutes}} minutes",
-  "activity.inCall": "In a call: {{app}}",
+  "activity.inCall": "In a call on",
   "activity.other": "Other addresses",
   "activity.calls": "Calls",
   "activity.callsHint": "Voice and video calls through the VPN to the app's call servers. Only whether and when: voice and video look the same, and direct peer-to-peer calls are not seen.",
